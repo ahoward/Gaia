@@ -2047,24 +2047,49 @@ class WeatherTask(Task, WeatherTaskHardeningMixin):
                         second=0,
                         microsecond=0,
                     )
+                    
+                    # Check if we're past today's scheduled time
                     if now_utc >= target_run_time_today:
-                        next_run_trigger_time = target_run_time_today + timedelta(
-                            days=1
+                        # Before scheduling for tomorrow, check if today's run exists
+                        today_gfs_init = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+                        existing_today_run = await self.db_manager.fetch_one(
+                            """
+                            SELECT id FROM weather_forecast_runs 
+                            WHERE gfs_init_time_utc = :gfs_init 
+                            AND status NOT IN ('error', 'stale_abandoned')
+                            LIMIT 1
+                            """,
+                            {"gfs_init": today_gfs_init}
                         )
+                        
+                        if existing_today_run:
+                            # Today's run exists, schedule for tomorrow
+                            next_run_trigger_time = target_run_time_today + timedelta(days=1)
+                            jitter_minutes = random.randint(0, 30)
+                            next_run_trigger_time = next_run_trigger_time + timedelta(minutes=jitter_minutes)
+                            wait_seconds = (next_run_trigger_time - now_utc).total_seconds()
+                            logger.info(
+                                f"Today's run exists (id={existing_today_run['id']}). Next run at {next_run_trigger_time} (jitter={jitter_minutes}m). Waiting {wait_seconds:.0f}s."
+                            )
+                            if wait_seconds > 0:
+                                await asyncio.sleep(wait_seconds)
+                            now_utc = datetime.now(timezone.utc)
+                        else:
+                            # Today's run missing - run immediately instead of waiting until tomorrow
+                            logger.warning(
+                                f"Past scheduled time ({target_run_time_today}) but no run for today's GFS init ({today_gfs_init}). Running immediately."
+                            )
                     else:
-                        next_run_trigger_time = target_run_time_today
-
-                    # Add random jitter (0-30 minutes) to spread validator start times
-                    jitter_minutes = random.randint(0, 30)
-                    next_run_trigger_time = next_run_trigger_time + timedelta(minutes=jitter_minutes)
-
-                    wait_seconds = (next_run_trigger_time - now_utc).total_seconds()
-                    logger.info(
-                        f"Current time: {now_utc}. Next weather run scheduled at {next_run_trigger_time} (jitter={jitter_minutes}m). Waiting for {wait_seconds:.2f} seconds."
-                    )
-                    if wait_seconds > 0:
-                        await asyncio.sleep(wait_seconds)
-                    now_utc = datetime.now(timezone.utc)
+                        # Before scheduled time, wait until then
+                        jitter_minutes = random.randint(0, 30)
+                        next_run_trigger_time = target_run_time_today + timedelta(minutes=jitter_minutes)
+                        wait_seconds = (next_run_trigger_time - now_utc).total_seconds()
+                        logger.info(
+                            f"Current time: {now_utc}. Next run at {next_run_trigger_time} (jitter={jitter_minutes}m). Waiting {wait_seconds:.0f}s."
+                        )
+                        if wait_seconds > 0:
+                            await asyncio.sleep(wait_seconds)
+                        now_utc = datetime.now(timezone.utc)
 
                 # Determine if we should create a new run
                 should_create_run = False

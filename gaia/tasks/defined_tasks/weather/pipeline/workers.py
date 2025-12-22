@@ -417,6 +417,13 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                 legacy_name = _pname
             job = await db.claim_validator_job(worker_name=_pname, job_type_prefix="weather.", is_utility_worker=False, legacy_worker_name=legacy_name)
     if job:
+        # Track current job for graceful shutdown release
+        try:
+            import gaia.tasks.defined_tasks.weather.pipeline.worker_main as _wm
+            _wm._current_job_id = job.get("id")
+            _wm._current_db = db
+        except Exception:
+            pass
         try:
             # Log concise claim
             try:
@@ -908,6 +915,7 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                     return True
                 
                 # Handle the result properly
+                # Note: complete_validator_job and fail_validator_job now auto-sync step status
                 if ok:
                     await db.complete_validator_job(job["id"], result={"ok": True})
                 elif ok is None:

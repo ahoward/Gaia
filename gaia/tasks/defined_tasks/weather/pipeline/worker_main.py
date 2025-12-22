@@ -18,6 +18,10 @@ from gaia.utils.gcsfs_safe_close import apply_gcsfs_threadsafe_close_patch
 # Use custom logger for consistency with other modules
 logger = get_logger(__name__)
 
+# Track current job for graceful shutdown release
+_current_job_id: Optional[int] = None
+_current_db: Optional[ValidatorDatabaseManager] = None
+
 
 def _patch_gcsfs_close_session() -> None:
     apply_gcsfs_threadsafe_close_patch()
@@ -278,17 +282,36 @@ async def utility_main() -> None:
         await db.close_all_connections()
 
 
+async def _release_current_job_on_shutdown() -> None:
+    """Release current in-progress job back to pending on graceful shutdown."""
+    global _current_job_id, _current_db
+    if _current_job_id is not None and _current_db is not None:
+        try:
+            await _current_db.release_validator_job(_current_job_id, "worker_graceful_shutdown")
+            logger.info(f"Released job {_current_job_id} on shutdown")
+        except Exception as e:
+            logger.warning(f"Failed to release job {_current_job_id} on shutdown: {e}")
+
+
 if __name__ == "__main__":
     # Simple signal-friendly runner
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
     task: Optional[asyncio.Task] = None
+    
+    def _handle_shutdown_signal():
+        """Handle shutdown signal - release job then cancel task."""
+        if task:
+            # Schedule job release before cancellation
+            loop.create_task(_release_current_job_on_shutdown())
+            task.cancel()
+    
     try:
         task = loop.create_task(main())
 
         for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, lambda: task.cancel() if task else None)
+            loop.add_signal_handler(sig, _handle_shutdown_signal)
 
         loop.run_until_complete(task)
     finally:

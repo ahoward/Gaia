@@ -1540,6 +1540,21 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
             RETURNING j.*
             """
             row = await self.fetch_one(query, params)
+            if row:
+                # Sync step status: mark linked step as in_progress
+                try:
+                    job_id = row.get("id")
+                    if job_id:
+                        await self.execute(
+                            """
+                            UPDATE weather_forecast_steps 
+                            SET status = 'in_progress'
+                            WHERE job_id = :job_id AND status IN ('pending', 'queued', 'retry_scheduled')
+                            """,
+                            {"job_id": job_id},
+                        )
+                except Exception:
+                    pass
             return dict(row) if row else None
         except Exception as e:
             logger.error(f"claim_validator_job error: {e}")
@@ -1560,6 +1575,42 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
             pass
 
     @track_operation("write")
+    async def release_validator_job(self, job_id: int, reason: str = "worker_shutdown") -> None:
+        """Release a job back to pending without incrementing retry count.
+        
+        Used for graceful worker shutdown - the job wasn't failed, it just needs
+        to be picked up by another worker.
+        """
+        try:
+            await self.execute(
+                """
+                UPDATE validator_jobs
+                SET status = 'pending',
+                    claimed_by = NULL,
+                    started_at = NULL,
+                    lease_expires_at = NULL,
+                    last_error = :reason
+                WHERE id = :job_id AND status = 'in_progress'
+                """,
+                {"job_id": job_id, "reason": reason[:500]},
+            )
+            # Sync step status: reset linked step back to pending (no retry count increment)
+            try:
+                await self.execute(
+                    """
+                    UPDATE weather_forecast_steps 
+                    SET status = 'pending', job_id = NULL
+                    WHERE job_id = :job_id AND status = 'in_progress'
+                    """,
+                    {"job_id": job_id},
+                )
+            except Exception:
+                pass
+            logger.info(f"Released job {job_id} back to pending: {reason}")
+        except Exception as e:
+            logger.warning(f"release_validator_job error for job {job_id}: {e}")
+
+    @track_operation("write")
     async def complete_validator_job(self, job_id: int, result: Optional[Dict[str, Any]] = None) -> None:
         try:
             params: Dict[str, Any] = {"job_id": job_id}
@@ -1577,6 +1628,19 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 WHERE id = :job_id
                 """
             await self.execute(query, params)
+            
+            # Sync step status: mark linked step as succeeded
+            try:
+                await self.execute(
+                    """
+                    UPDATE weather_forecast_steps 
+                    SET status = 'succeeded', completed_at = NOW()
+                    WHERE job_id = :job_id AND status NOT IN ('succeeded', 'failed')
+                    """,
+                    {"job_id": job_id},
+                )
+            except Exception:
+                pass  # Non-critical - step may not exist for all job types
         except Exception as e:
             logger.error(f"complete_validator_job error: {e}")
 
@@ -1601,6 +1665,20 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     """,
                     {"job_id": job_id, "err": error_message[:10000], "delay": schedule_retry_in_seconds},
                 )
+                # Sync step status: mark linked step for retry
+                try:
+                    await self.execute(
+                        """
+                        UPDATE weather_forecast_steps 
+                        SET status = 'retry_scheduled', 
+                            next_retry_time = NOW() + (:delay * INTERVAL '1 second'),
+                            retry_count = COALESCE(retry_count, 0) + 1
+                        WHERE job_id = :job_id AND status NOT IN ('succeeded', 'failed')
+                        """,
+                        {"job_id": job_id, "delay": schedule_retry_in_seconds},
+                    )
+                except Exception:
+                    pass
             else:
                 await self.execute(
                     """
@@ -1613,6 +1691,18 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     """,
                     {"job_id": job_id, "err": error_message[:10000]},
                 )
+                # Sync step status: mark linked step as failed (permanent)
+                try:
+                    await self.execute(
+                        """
+                        UPDATE weather_forecast_steps 
+                        SET status = 'failed', completed_at = NOW(), job_id = NULL
+                        WHERE job_id = :job_id AND status NOT IN ('succeeded', 'failed')
+                        """,
+                        {"job_id": job_id},
+                    )
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"fail_validator_job error: {e}")
 
@@ -1641,12 +1731,18 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     OR (s.status = 'waiting_for_truth' AND s.next_retry_time IS NOT NULL AND s.next_retry_time <= NOW())
                   )
                   AND COALESCE(s.retry_count, 0) < 5  -- Skip steps that have exceeded retry limit
-                  -- Skip if already have an active job for this step
+                  -- Skip if already have an active OR completed job for this step
                   AND NOT EXISTS (
                     SELECT 1 FROM validator_jobs vj
                     WHERE vj.run_id = s.run_id AND vj.miner_uid = s.miner_uid
                       AND vj.job_type = 'weather.era5'
-                      AND vj.status IN ('pending', 'in_progress', 'retry_scheduled')
+                      AND vj.status IN ('pending', 'in_progress', 'retry_scheduled', 'completed')
+                  )
+                  -- CRITICAL: Skip if score already exists in weather_forecast_stats
+                  AND NOT EXISTS (
+                    SELECT 1 FROM weather_forecast_stats wfs
+                    WHERE wfs.run_id = s.run_id AND wfs.miner_uid = s.miner_uid
+                      AND wfs.era5_score_24h IS NOT NULL
                   )
                 ORDER BY s.run_id ASC, s.miner_uid ASC
                 LIMIT :limit

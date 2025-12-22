@@ -526,10 +526,10 @@ async def run_item(
                         {"rid": run_id, "uid": miner_uid},
                     )
                     if row:
-                        # Enqueue the miner-level ERA5 step after ~2 minutes
-                        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
-                        scheduled = _dt.now(_tz.utc) + _td(minutes=2)
-                        await db.enqueue_validator_job(
+                        # Use singleton job to prevent duplicates
+                        singleton_key = f"era5_score_run_{run_id}_miner_{miner_uid}_testmode"
+                        job_id = await db.enqueue_singleton_job(
+                            singleton_key=singleton_key,
                             job_type="weather.era5",
                             payload={
                                 "run_id": run_id,
@@ -537,14 +537,13 @@ async def run_item(
                                 "response_id": response_id,
                             },
                             priority=85,
-                            scheduled_at=scheduled,
                             run_id=run_id,
                             miner_uid=miner_uid,
-                            response_id=response_id,
                         )
-                        logger.info(
-                            f"[Day1Step] TEST MODE: Scheduled immediate ERA5 job (in ~2m) for run {run_id}, miner {miner_uid}"
-                        )
+                        if job_id:
+                            logger.info(
+                                f"[Day1Step] TEST MODE: Scheduled immediate ERA5 job {job_id} for run {run_id}, miner {miner_uid}"
+                            )
             except Exception as _e_enqueue:
                 logger.warning(
                     f"[Day1Step] TEST MODE: Failed to enqueue ERA5 job fast-path for run {run_id}, miner {miner_uid}: {_e_enqueue}"
