@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 import asyncio
 from datetime import datetime, timezone, timedelta
-from typing import List, Dict, Any, Optional
+from typing import Dict
 
 import sqlalchemy as sa
-import random
 
 from gaia.validator.database.validator_database_manager import ValidatorDatabaseManager
-from gaia.tasks.defined_tasks.weather.pipeline.steps.step_logger import schedule_retry
 from gaia.tasks.defined_tasks.weather.weather_task import WeatherTask
 
 
@@ -208,83 +206,27 @@ async def reconcile_run(db: ValidatorDatabaseManager, run_id: int) -> int:
                 except Exception:
                     pass
 
-        # Also skip leads already scored in stats (avoid duplicate work)
-        stats_row = await db.fetch_one(
-            sa.text(
-                """
-                SELECT era5_score_24h, era5_score_48h, era5_score_72h, era5_score_96h,
-                       era5_score_120h, era5_score_144h, era5_score_168h, era5_score_192h,
-                       era5_score_216h, era5_score_240h
-                FROM weather_forecast_stats
-                WHERE run_id = :rid AND miner_uid = :uid
-                """
-            ),
-            {"rid": run_id, "uid": uid},
-        )
-        scored_by_lead: Dict[int, bool] = {}
-        if stats_row:
-            cols = [24,48,72,96,120,144,168,192,216,240]
-            for idx, lh in enumerate(cols):
-                val = list(stats_row.values())[idx]
-                scored_by_lead[lh] = val is not None
-
-        # Choose only the earliest pending available lead to reduce churn
-        pending_available: List[int] = []
+        # Use unified method for all available leads - duplicate checks happen inside
         for lh in EXPECTED_LEADS:
-            if scored_by_lead.get(lh):
-                continue
-            if present_by_lead.get(lh) in {"queued", "in_progress", "succeeded", "failed"}:
-                continue
-            # Also skip if already have too many jobs for this step
-            job_count = await db.fetch_one(
-                sa.text(
-                    """
-                    SELECT COUNT(*) as cnt FROM validator_jobs
-                    WHERE run_id = :rid AND miner_uid = :uid AND job_type = 'weather.era5'
-                    """
-                ),
-                {"rid": run_id, "uid": uid},
-            )
-            if job_count and int(job_count.get("cnt", 0)) >= 5:
-                continue  # Stop creating jobs after 5 attempts
             if not lead_truth_ready(lh):
                 continue
-            pending_available.append(lh)
-
-        if pending_available:
-            lh = min(pending_available)
-            # Check existing retry count for this step before scheduling
-            existing_step = await db.fetch_one(
-                sa.text(
-                    """
-                    SELECT retry_count FROM weather_forecast_steps
-                    WHERE run_id = :rid AND miner_uid = :uid AND step_name = 'era5' AND substep = 'score' AND lead_hours = :lh
-                    """
-                ),
-                {"rid": run_id, "uid": uid, "lh": lh},
-            )
-            existing_retry_count = int(existing_step.get("retry_count") or 0) if existing_step else 0
-            if existing_retry_count >= 5:
-                continue  # Don't reschedule if already retried too many times
+            # Skip steps that are actively being processed
+            if present_by_lead.get(lh) in {"queued", "in_progress"}:
+                continue
             
-            # Jitter 0..3600s to prevent thundering herd (no fixed 30 min delay)
-            next_time = now_utc + timedelta(seconds=random.randint(0, 3600))
-            await schedule_retry(
-                db,
+            # Use unified method - all duplicate checks (score exists, step terminal, 
+            # retry limits, existing jobs) are handled inside
+            job_id = await db.create_era5_scoring_job(
                 run_id=run_id,
                 miner_uid=uid,
-                miner_hotkey=r.get("miner_hotkey", "unknown"),
-                step_name="era5",
-                substep="score",
+                miner_hotkey=r.get("miner_hotkey") or "unknown",
+                response_id=int(r["response_id"]),
                 lead_hours=lh,
-                error_json={"type": "reconciled_missing_step", "message": "scheduled first attempt after availability"},
-                retry_count=existing_retry_count + 1,  # Increment existing count, not reset to 1
-                next_retry_time=next_time,
+                priority=100,
             )
-            inserted += 1
+            if job_id:
+                inserted += 1
 
-    # After backfilling steps, enqueue jobs for due steps via helper
-    await db.enqueue_weather_step_jobs(limit=500)
     return inserted
 
 
@@ -303,5 +245,6 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 

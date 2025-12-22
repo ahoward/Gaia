@@ -1079,35 +1079,33 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                     if not confirmed:
                         await db.fail_validator_job(job["id"], "truth_times_missing", schedule_retry_in_seconds=3600)
                         return True
-                    # Enqueue/mark step rows per miner for these confirmed leads
+                    # Get miners with response_id for create_era5_scoring_job
                     miners = await db.fetch_all(
                         """
-                        SELECT DISTINCT miner_uid, miner_hotkey
+                        SELECT DISTINCT ON (miner_uid) miner_uid, miner_hotkey, id AS response_id
                         FROM weather_miner_responses
                         WHERE run_id = :rid
                           AND verification_passed IS TRUE
                           AND status = 'verified_manifest_store_opened'
+                        ORDER BY miner_uid, id DESC
                         """,
                         {"rid": rid},
                     )
-                    from gaia.tasks.defined_tasks.weather.pipeline.steps.step_logger import log_start
                     created = 0
                     for h in confirmed:
                         for m in miners:
-                            try:
-                                await log_start(
-                                    db,
-                                    run_id=int(rid),
-                                    miner_uid=int(m["miner_uid"]),
-                                    miner_hotkey=m.get("miner_hotkey") or "unknown",
-                                    step_name="era5",
-                                    substep="score",
-                                    lead_hours=int(h),
-                                )
+                            # Use unified method - all duplicate checks happen inside
+                            job_id = await db.create_era5_scoring_job(
+                                run_id=int(rid),
+                                miner_uid=int(m["miner_uid"]),
+                                miner_hotkey=m.get("miner_hotkey") or "unknown",
+                                response_id=int(m["response_id"]),
+                                lead_hours=int(h),
+                                priority=100,
+                            )
+                            if job_id:
                                 created += 1
-                            except Exception:
-                                pass
-                    await db.complete_validator_job(job["id"], result={"scheduled_leads": confirmed, "rows": created})
+                    await db.complete_validator_job(job["id"], result={"scheduled_leads": confirmed, "jobs": created})
                     return True
                 except Exception as e:
                     await db.fail_validator_job(job["id"], f"truth_guard_exception: {e}", schedule_retry_in_seconds=6*3600)
@@ -1117,7 +1115,6 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                 try:
                     from gaia.tasks.defined_tasks.weather.pipeline.steps.era5_step import _get_era5_truth
                     from gaia.tasks.defined_tasks.weather.weather_task import WeatherTask
-                    from gaia.tasks.defined_tasks.weather.pipeline.steps.step_logger import log_start
                     import os as _os
                     _tm = _os.getenv("WEATHER_TASK_TEST_MODE", "").strip().lower() in ("1","true","yes","on")
                     t = WeatherTask(db_manager=db, node_type="validator", test_mode=_tm)
@@ -1187,86 +1184,39 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                                     pass
                         if not confirmed:
                             continue
+                        # Get miners with response_id for create_era5_scoring_job
                         miners = await db.fetch_all(
                             """
-                            SELECT DISTINCT miner_uid, miner_hotkey
+                            SELECT DISTINCT ON (miner_uid) miner_uid, miner_hotkey, id AS response_id
                             FROM weather_miner_responses
                             WHERE run_id = :rid
                               AND verification_passed IS TRUE
                               AND status = 'verified_manifest_store_opened'
+                            ORDER BY miner_uid, id DESC
                             """,
                             {"rid": rid},
                         )
-                        # Build skip sets to avoid re-scoring already completed leads
-                        try:
-                            rows_succeeded = await db.fetch_all(
-                                """
-                                SELECT miner_uid, lead_hours
-                                FROM weather_forecast_steps
-                                WHERE run_id = :rid AND step_name = 'era5' AND substep = 'score' AND status = 'succeeded'
-                                """,
-                                {"rid": rid},
-                            )
-                        except Exception:
-                            rows_succeeded = []
-                        try:
-                            rows_failed = await db.fetch_all(
-                                """
-                                SELECT miner_uid, lead_hours
-                                FROM weather_forecast_steps
-                                WHERE run_id = :rid AND step_name = 'era5' AND substep = 'score' AND status = 'failed'
-                                """,
-                                {"rid": rid},
-                            )
-                        except Exception:
-                            rows_failed = []
-                        try:
-                            rows_scored = await db.fetch_all(
-                                """
-                                SELECT miner_uid, lead_hours
-                                FROM weather_miner_scores
-                                WHERE run_id = :rid AND lead_hours IS NOT NULL AND score_type LIKE 'era5_rmse_%'
-                                GROUP BY miner_uid, lead_hours
-                                """,
-                                {"rid": rid},
-                            )
-                        except Exception:
-                            rows_scored = []
-                        succeeded_set = {(int(r.get("miner_uid")), int(r.get("lead_hours"))) for r in rows_succeeded if r and r.get("lead_hours") is not None}
-                        failed_set = {(int(r.get("miner_uid")), int(r.get("lead_hours"))) for r in rows_failed if r and r.get("lead_hours") is not None}
-                        scored_set = {(int(r.get("miner_uid")), int(r.get("lead_hours"))) for r in rows_scored if r and r.get("lead_hours") is not None}
-                        try:
-                            logger.info(
-                                f"[ERA5 Guard] Run {rid}: confirmed leads {confirmed} — scheduling for {len(miners or [])} miners"
-                            )
-                        except Exception:
-                            pass
+                        logger.info(
+                            f"[ERA5 Guard] Run {rid}: confirmed leads {confirmed} — scheduling for {len(miners or [])} miners"
+                        )
                         run_created = 0
                         for h in confirmed:
                             for m in miners:
-                                key = (int(m["miner_uid"]), int(h))
-                                if key in succeeded_set or key in scored_set or key in failed_set:
-                                    continue
-                                try:
-                                    await log_start(
-                                        db,
-                                        run_id=rid,
-                                        miner_uid=int(m["miner_uid"]),
-                                        miner_hotkey=m.get("miner_hotkey") or "unknown",
-                                        step_name="era5",
-                                        substep="score",
-                                        lead_hours=int(h),
-                                    )
+                                # Use unified method - all duplicate checks happen inside
+                                job_id = await db.create_era5_scoring_job(
+                                    run_id=rid,
+                                    miner_uid=int(m["miner_uid"]),
+                                    miner_hotkey=m.get("miner_hotkey") or "unknown",
+                                    response_id=int(m["response_id"]),
+                                    lead_hours=int(h),
+                                    priority=100,
+                                )
+                                if job_id:
                                     total_created += 1
                                     run_created += 1
-                                except Exception:
-                                    pass
-                        try:
-                            logger.info(
-                                f"[ERA5 Guard] Run {rid}: created {run_created} step rows"
-                            )
-                        except Exception:
-                            pass
+                        logger.info(
+                            f"[ERA5 Guard] Run {rid}: created {run_created} jobs"
+                        )
                     if total_created > 0:
                         await db.complete_validator_job(job["id"], result={"scheduled_rows": total_created})
                     else:

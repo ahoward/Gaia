@@ -1707,16 +1707,173 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
             logger.error(f"fail_validator_job error: {e}")
 
     @track_operation("write")
+    async def create_era5_scoring_job(
+        self,
+        *,
+        run_id: int,
+        miner_uid: int,
+        miner_hotkey: str,
+        response_id: int,
+        lead_hours: int,
+        priority: int = 100,
+    ) -> Optional[int]:
+        """Unified ERA5 scoring job creation with comprehensive duplicate prevention.
+        
+        This is the SINGLE entry point for creating ERA5 scoring jobs. All callers
+        (enqueue_weather_step_jobs, era5_truth_guard_all, reconcile_run) should use this.
+        
+        Checks performed (in order):
+        1. Score already exists in weather_miner_scores for this lead hour
+        2. Step status is terminal (succeeded, failed) 
+        3. Step retry count exceeded (>= 5)
+        4. Active or completed job already exists for this run/miner/lead
+        5. Total job count for this singleton_key >= 5 (exhausted retries)
+        
+        Returns job_id if created, None if skipped for any reason.
+        """
+        try:
+            # Check 1: Score already exists for this specific lead hour
+            score_exists = await self.fetch_one(
+                """
+                SELECT 1 FROM weather_miner_scores
+                WHERE run_id = :rid AND miner_uid = :uid AND lead_hours = :lh
+                  AND score_type LIKE 'era5_rmse_%'
+                LIMIT 1
+                """,
+                {"rid": run_id, "uid": miner_uid, "lh": lead_hours},
+            )
+            if score_exists:
+                logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: score already exists")
+                return None
+            
+            # Check 2: Step status is terminal (succeeded or failed)
+            step_row = await self.fetch_one(
+                """
+                SELECT status, retry_count FROM weather_forecast_steps
+                WHERE run_id = :rid AND miner_uid = :uid
+                  AND step_name = 'era5' AND substep = 'score' AND lead_hours = :lh
+                """,
+                {"rid": run_id, "uid": miner_uid, "lh": lead_hours},
+            )
+            if step_row:
+                step_status = step_row.get("status")
+                retry_count = step_row.get("retry_count") or 0
+                
+                if step_status in ("succeeded", "failed"):
+                    logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: step status is {step_status}")
+                    return None
+                
+                # Check 3: Retry count exceeded
+                if retry_count >= 5:
+                    logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: retry count {retry_count} >= 5")
+                    return None
+            
+            # Check 4 & 5: Use singleton job creation with lead-specific key
+            singleton_key = f"era5_score_run_{run_id}_miner_{miner_uid}_L{lead_hours}"
+            
+            # First check total job count for this key
+            count_row = await self.fetch_one(
+                """
+                SELECT COUNT(*) as cnt FROM validator_jobs 
+                WHERE singleton_key = :sk
+                """,
+                {"sk": singleton_key},
+            )
+            if count_row and count_row.get("cnt", 0) >= 5:
+                logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: 5+ jobs already exist for this key")
+                return None
+            
+            # Check for active OR completed job (we don't want to recreate completed work)
+            existing_job = await self.fetch_one(
+                """
+                SELECT id, status FROM validator_jobs
+                WHERE singleton_key = :sk
+                  AND status IN ('pending', 'in_progress', 'retry_scheduled', 'completed')
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                {"sk": singleton_key},
+            )
+            if existing_job:
+                logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: job {existing_job['id']} exists with status {existing_job['status']}")
+                return None
+            
+            # All checks passed - create the job atomically
+            payload = {
+                "run_id": run_id,
+                "miner_uid": miner_uid,
+                "miner_hotkey": miner_hotkey,
+                "response_id": response_id,
+                "lead_hours": lead_hours,
+            }
+            payload_json = dumps(payload) if JSON_PERFORMANCE_AVAILABLE else json.dumps(payload)
+            
+            result = await self.fetch_one(
+                """
+                INSERT INTO validator_jobs 
+                (singleton_key, job_type, priority, status, payload, run_id, miner_uid, response_id)
+                SELECT :sk, 'weather.era5', :p, 'pending', CAST(:payload AS jsonb), :rid, :uid, :resp_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM validator_jobs 
+                    WHERE singleton_key = :sk
+                    AND status IN ('pending', 'in_progress', 'retry_scheduled', 'completed')
+                )
+                RETURNING id
+                """,
+                {
+                    "sk": singleton_key,
+                    "p": priority,
+                    "payload": payload_json,
+                    "rid": run_id,
+                    "uid": miner_uid,
+                    "resp_id": response_id,
+                },
+            )
+            
+            if result:
+                job_id = int(result["id"])
+                logger.debug(f"[ERA5 Job] Created job {job_id} for run {run_id} miner {miner_uid} L{lead_hours}h")
+                
+                # Update step to 'queued' status and link job_id
+                try:
+                    await self.execute(
+                        """
+                        UPDATE weather_forecast_steps 
+                        SET status = 'queued', job_id = :jid
+                        WHERE run_id = :rid AND miner_uid = :uid
+                          AND step_name = 'era5' AND substep = 'score' AND lead_hours = :lh
+                          AND status NOT IN ('succeeded', 'failed')
+                        """,
+                        {"jid": job_id, "rid": run_id, "uid": miner_uid, "lh": lead_hours},
+                    )
+                except Exception as e:
+                    logger.warning(f"[ERA5 Job] Failed to update step status for job {job_id}: {e}")
+                
+                return job_id
+            else:
+                logger.debug(f"[ERA5 Job] Atomic insert failed (race condition) for run {run_id} miner {miner_uid} L{lead_hours}h")
+                return None
+                
+        except Exception as e:
+            logger.error(f"create_era5_scoring_job error: {e}")
+            return None
+
+    @track_operation("write")
     async def enqueue_weather_step_jobs(self, limit: int = 200) -> int:
         """Scan weather_forecast_steps for pending/retry and enqueue validator_jobs for them.
+        
+        For ERA5 scoring, delegates to create_era5_scoring_job() which has comprehensive
+        duplicate prevention. Seed steps use separate atomic insert logic.
+        
         Returns number of jobs inserted.
         """
         try:
+            # Simplified query - duplicate prevention is handled by create_era5_scoring_job
             steps = await self.fetch_all(
                 """
                 SELECT s.id AS step_id, s.run_id, s.miner_uid, s.step_name,
-                       r.id AS response_id, r.miner_hotkey, r.status as response_status, r.verification_passed, s.substep, s.lead_hours,
-                       s.retry_count
+                       r.id AS response_id, r.miner_hotkey, r.status as response_status, 
+                       r.verification_passed, s.substep, s.lead_hours, s.retry_count, s.status
                 FROM weather_forecast_steps s
                 LEFT JOIN weather_miner_responses r
                   ON r.run_id = s.run_id AND r.miner_uid = s.miner_uid
@@ -1730,36 +1887,19 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     OR (s.status = 'retry_scheduled' AND (s.next_retry_time IS NULL OR s.next_retry_time <= NOW()))
                     OR (s.status = 'waiting_for_truth' AND s.next_retry_time IS NOT NULL AND s.next_retry_time <= NOW())
                   )
-                  AND COALESCE(s.retry_count, 0) < 5  -- Skip steps that have exceeded retry limit
-                  -- Skip if already have an active OR completed job for this step
-                  AND NOT EXISTS (
-                    SELECT 1 FROM validator_jobs vj
-                    WHERE vj.run_id = s.run_id AND vj.miner_uid = s.miner_uid
-                      AND vj.job_type = 'weather.era5'
-                      AND vj.status IN ('pending', 'in_progress', 'retry_scheduled', 'completed')
-                  )
-                  -- CRITICAL: Skip if score already exists in weather_forecast_stats
-                  AND NOT EXISTS (
-                    SELECT 1 FROM weather_forecast_stats wfs
-                    WHERE wfs.run_id = s.run_id AND wfs.miner_uid = s.miner_uid
-                      AND wfs.era5_score_24h IS NOT NULL
-                  )
-                ORDER BY s.run_id ASC, s.miner_uid ASC
+                ORDER BY s.run_id ASC, s.miner_uid ASC, s.lead_hours ASC
                 LIMIT :limit
                 """,
                 {"limit": limit},
             )
             inserted = 0
-            try:
-                logger.debug(f"[EnqueueSteps] Scanned {len(steps)} step rows for job creation")
-            except Exception:
-                pass
+            logger.debug(f"[EnqueueSteps] Scanned {len(steps)} step rows for job creation")
+            
             for s in steps:
                 step_name = s.get("step_name")
                 
                 # Special handling for seed steps - use atomic insert to prevent duplicates
                 if step_name == "seed" and s.get("substep") == "download_gfs":
-                    # Use atomic insert with WHERE NOT EXISTS for run-level seed/download_gfs
                     payload = {
                         "run_id": s["run_id"],
                         "miner_uid": s["miner_uid"],
@@ -1769,7 +1909,6 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                         "substep": "download_gfs",
                         "miner_hotkey": s.get("miner_hotkey"),
                     }
-                    # Check if a seed job already exists for this run
                     row = await self.fetch_one(
                         """
                         INSERT INTO validator_jobs (job_type, priority, status, payload, scheduled_at, run_id, miner_uid, response_id, step_id)
@@ -1784,7 +1923,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                         """,
                         {
                             "job_type": "weather.seed",
-                            "priority": 50,  # Higher priority for seed
+                            "priority": 50,
                             "payload": dumps(payload) if JSON_PERFORMANCE_AVAILABLE else json.dumps(payload),
                             "run_id": s["run_id"],
                             "miner_uid": s["miner_uid"],
@@ -1794,7 +1933,6 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     job_id = int(row["id"]) if row else None
                     if job_id:
                         inserted += 1
-                        # Link from step to job for easier joins and mark queued to avoid re-enqueue
                         try:
                             await self.execute(
                                 "UPDATE weather_forecast_steps SET job_id = :jid, status = 'queued' WHERE id = :sid",
@@ -1804,63 +1942,38 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                             pass
                     continue
                 
-                # For per-miner steps, require valid response
+                # ERA5 scoring - use unified method with comprehensive duplicate prevention
                 if step_name == "era5":
-                    # Drop any legacy/leadless rows as extra safety
                     if s.get("substep") != "score" or s.get("lead_hours") is None:
                         continue
-                    # Require verified responses or acceptable status before scoring
+                    
+                    # Require verified response or acceptable status
                     response_status = s.get("response_status")
                     verification_passed = s.get("verification_passed") is True
-                    if not (
-                        verification_passed
-                        or response_status in ("forecast_ready", "day1_scored", "era5_scored")
-                    ):
+                    if not (verification_passed or response_status in ("forecast_ready", "day1_scored", "era5_scored")):
                         continue
-                    # Do not enqueue if step is marked waiting_for_truth
+                    
+                    # Skip waiting_for_truth steps (they'll become ready later)
                     if s.get("status") == "waiting_for_truth":
                         continue
-
-                # Also skip if no response_id for scoring steps
-                if step_name in ("era5",) and s.get("response_id") is None:
-                    continue
                     
-                payload = {
-                    "run_id": s["run_id"],
-                    "miner_uid": s["miner_uid"],
-                    "response_id": s.get("response_id"),
-                    "step_id": s["step_id"],
-                    "step": step_name,
-                    "miner_hotkey": s.get("miner_hotkey"),
-                }
-                # CRITICAL FIX: Use singleton jobs to prevent race condition duplicates
-                lh = s.get("lead_hours")
-                if lh is not None:
-                    singleton_key = f"{step_name}_score_run_{s['run_id']}_miner_{s['miner_uid']}_L{int(lh)}"
-                else:
-                    singleton_key = f"{step_name}_score_run_{s['run_id']}_miner_{s['miner_uid']}"
-                job_id = await self.enqueue_singleton_job(
-                    singleton_key=singleton_key,
-                    job_type=f"weather.{step_name}",
-                    payload=payload,
-                    priority=100,
-                    run_id=s["run_id"],
-                    miner_uid=s["miner_uid"],
-                )
-                if job_id:
-                    inserted += 1
-                    # Link from step to job for easier joins and mark queued to avoid re-enqueue
-                    try:
-                        await self.execute(
-                            "UPDATE weather_forecast_steps SET job_id = :jid, status = 'queued' WHERE id = :sid",
-                            {"jid": job_id, "sid": s["step_id"]},
-                        )
-                    except Exception:
-                        pass
-            try:
-                logger.info(f"[EnqueueSteps] Created {inserted} jobs from steps")
-            except Exception:
-                pass
+                    # Skip if no response_id
+                    if s.get("response_id") is None:
+                        continue
+                    
+                    # Use unified method - all duplicate checks happen inside
+                    job_id = await self.create_era5_scoring_job(
+                        run_id=s["run_id"],
+                        miner_uid=s["miner_uid"],
+                        miner_hotkey=s.get("miner_hotkey") or "unknown",
+                        response_id=s["response_id"],
+                        lead_hours=int(s["lead_hours"]),
+                        priority=100,
+                    )
+                    if job_id:
+                        inserted += 1
+            
+            logger.info(f"[EnqueueSteps] Created {inserted} jobs from steps")
             return inserted
         except Exception as e:
             logger.error(f"enqueue_weather_step_jobs error: {e}")
