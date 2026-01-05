@@ -1763,9 +1763,19 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: step status is {step_status}")
                     return None
                 
-                # Check 3: Retry count exceeded
+                # Check 3: Retry count exceeded - mark as permanently failed so we stop scanning
                 if retry_count >= 5:
-                    logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: retry count {retry_count} >= 5")
+                    logger.info(f"[ERA5 Job] Marking run {run_id} miner {miner_uid} L{lead_hours}h as FAILED: retry count {retry_count} >= 5")
+                    await self.execute(
+                        """
+                        UPDATE weather_forecast_steps
+                        SET status = 'failed'
+                        WHERE run_id = :rid AND miner_uid = :uid
+                          AND step_name = 'era5' AND substep = 'score' AND lead_hours = :lh
+                          AND status NOT IN ('succeeded', 'failed')
+                        """,
+                        {"rid": run_id, "uid": miner_uid, "lh": lead_hours},
+                    )
                     return None
             
             # Check 4 & 5: Use singleton job creation with lead-specific key
@@ -1812,10 +1822,10 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 """
                 INSERT INTO validator_jobs 
                 (singleton_key, job_type, priority, status, payload, run_id, miner_uid, response_id)
-                SELECT :sk, 'weather.era5', :p, 'pending', CAST(:payload AS jsonb), :rid, :uid, :resp_id
+                SELECT CAST(:sk AS TEXT), 'weather.era5', :p, 'pending', CAST(:payload AS jsonb), :rid, :uid, :resp_id
                 WHERE NOT EXISTS (
                     SELECT 1 FROM validator_jobs 
-                    WHERE singleton_key = :sk
+                    WHERE singleton_key = CAST(:sk AS TEXT)
                     AND status IN ('pending', 'in_progress', 'retry_scheduled', 'completed')
                 )
                 RETURNING id

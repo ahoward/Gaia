@@ -845,10 +845,11 @@ class GaiaValidator:
             avail_gb = min(avail_gb, max(0.0, limit_gb - 1.0))
 
         # Heuristics and env overrides
+        # Peak memory per worker during ERA5 scoring is ~10GB due to large xarray datasets
         try:
-            per_worker_gb = float(os.getenv("WEATHER_WORKER_PEAK_GB", "5"))
+            per_worker_gb = float(os.getenv("WEATHER_WORKER_PEAK_GB", "10"))
         except Exception:
-            per_worker_gb = 5.0
+            per_worker_gb = 10.0
         try:
             reserve_gb = float(os.getenv("WEATHER_MEMORY_RESERVE_GB", "2"))
         except Exception:
@@ -3880,26 +3881,27 @@ class GaiaValidator:
                     
                     logger.info("🚀 Job enqueuer starting after database stability wait")
 
-                    # Startup recovery: reset potentially-stuck periodic jobs
+                    # Startup recovery: reset ALL in_progress jobs regardless of lease status
+                    # On fresh start, no workers are actually working - all in_progress jobs are orphaned
                     try:
-                        await db.execute(
+                        reset_result = await db.fetch_one(
                             """
-                            UPDATE validator_jobs
-                            SET status = 'pending', claimed_by = NULL, started_at = NULL, lease_expires_at = NULL
-                            WHERE status = 'in_progress'
-                              AND (
-                                job_type LIKE 'stats.%' OR
-                                job_type LIKE 'metagraph.%' OR
-                                job_type LIKE 'miners.%' OR
-                                job_type LIKE 'era5.%' OR
-                                job_type LIKE 'ops.%' OR
-                                job_type LIKE 'db.%'
-                              )
+                            WITH reset_jobs AS (
+                                UPDATE validator_jobs
+                                SET status = 'pending', claimed_by = NULL, started_at = NULL, lease_expires_at = NULL
+                                WHERE status = 'in_progress'
+                                RETURNING id
+                            )
+                            SELECT COUNT(*) as reset_count FROM reset_jobs
                             """
                         )
-                        logger.info("[JobEnqueuer] Reset in-progress periodic jobs to pending (startup recovery)")
+                        reset_count = reset_result["reset_count"] if reset_result else 0
+                        if reset_count > 0:
+                            logger.info(f"[JobEnqueuer] ♻️ Startup recovery: reset {reset_count} orphaned in_progress jobs to pending")
+                        else:
+                            logger.info("[JobEnqueuer] Startup recovery: no orphaned jobs found")
                     except Exception as _reset_err:
-                        logger.warning(f"[JobEnqueuer] Failed to reset deregistration job on startup: {_reset_err}")
+                        logger.warning(f"[JobEnqueuer] Failed to reset orphaned jobs on startup: {_reset_err}")
 
                     # Track last enqueued dates to avoid relying on exact clock minutes
                     last_reconcile_date = None
@@ -3931,29 +3933,33 @@ class GaiaValidator:
                     )
                     last_miner_dereg_at = startup_now
                     
+                    last_stale_job_reset_at = None
+                    
                     while not self._shutdown_event.is_set():
                         try:
-                            # Periodic recovery: unstick any expired in-progress periodic jobs
-                            try:
-                                await db.execute(
-                                    """
-                                    UPDATE validator_jobs
-                                    SET status = 'pending', claimed_by = NULL, started_at = NULL, lease_expires_at = NULL
-                                    WHERE status = 'in_progress'
-                                      AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
-                                      AND (
-                                        job_type LIKE 'stats.%' OR
-                                        job_type LIKE 'metagraph.%' OR
-                                        job_type LIKE 'miners.%' OR
-                                        job_type LIKE 'era5.%' OR
-                                        job_type LIKE 'ops.%' OR
-                                        job_type LIKE 'db.%'
-                                      )
-                                    """
-                                )
-                            except Exception:
-                                pass
                             now = _dt.datetime.now(_dt.timezone.utc)
+                            
+                            # Periodic recovery: reset ALL stale in_progress jobs every 5 minutes
+                            if last_stale_job_reset_at is None or (now - last_stale_job_reset_at).total_seconds() >= 300:
+                                try:
+                                    reset_result = await db.fetch_one(
+                                        """
+                                        WITH reset_jobs AS (
+                                            UPDATE validator_jobs
+                                            SET status = 'pending', claimed_by = NULL, started_at = NULL, lease_expires_at = NULL
+                                            WHERE status = 'in_progress'
+                                              AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+                                            RETURNING id
+                                        )
+                                        SELECT COUNT(*) as reset_count FROM reset_jobs
+                                        """
+                                    )
+                                    reset_count = reset_result["reset_count"] if reset_result else 0
+                                    if reset_count > 0:
+                                        logger.info(f"[JobEnqueuer] ♻️ Periodic recovery: reset {reset_count} stale jobs to pending")
+                                    last_stale_job_reset_at = now
+                                except Exception as _stale_err:
+                                    logger.debug(f"[JobEnqueuer] Stale job reset failed: {_stale_err}")
                             # Stats aggregation and subnet snapshot every 10 minutes (gated)
                             try:
                                 if (

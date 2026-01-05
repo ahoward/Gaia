@@ -35,7 +35,27 @@ class DataNotReadyError(Exception):
 
 
 # Lightweight in-process cache for ERA5 truth per (run_id, leads)
+# Limited to MAX_ERA5_CACHE_ENTRIES to prevent unbounded memory growth
 _era5_truth_cache: Dict[Tuple[int, Tuple[int, ...]], Any] = {}
+_era5_truth_cache_order: list = []  # Track insertion order for LRU eviction
+MAX_ERA5_CACHE_ENTRIES = 3  # Keep only 3 most recent run datasets (~1-2GB each)
+
+
+def _cleanup_era5_cache():
+    """Evict oldest entries when cache exceeds limit."""
+    import gc
+    while len(_era5_truth_cache) > MAX_ERA5_CACHE_ENTRIES and _era5_truth_cache_order:
+        oldest_key = _era5_truth_cache_order.pop(0)
+        if oldest_key in _era5_truth_cache:
+            try:
+                old_ds = _era5_truth_cache.pop(oldest_key)
+                if hasattr(old_ds, 'close'):
+                    old_ds.close()
+                del old_ds
+                logger.debug(f"[ERA5Cache] Evicted old cache entry: run_id={oldest_key[0]}")
+            except Exception:
+                pass
+    gc.collect()
 
 
 async def _get_era5_truth(task: WeatherTask, run_id: int, gfs_init, leads: list[int], *, prefer_cache_only: bool = False):
@@ -65,7 +85,7 @@ async def _get_era5_truth(task: WeatherTask, run_id: int, gfs_init, leads: list[
             try:
                 use_progressive_fetch = task.config.get("progressive_era5_fetch", True)
                 if use_progressive_fetch:
-                    from ...data.acquisition import fetch_era5_data_progressive
+                    from ...utils.era5_api import fetch_era5_data_progressive
                     ds = await fetch_era5_data_progressive(
                         target_datetimes, cache_dir=Path(cache_dir_str), cache_only=True
                     )
@@ -90,7 +110,7 @@ async def _get_era5_truth(task: WeatherTask, run_id: int, gfs_init, leads: list[
             try:
                 use_progressive_fetch = task.config.get("progressive_era5_fetch", True)
                 if use_progressive_fetch:
-                    from ...data.acquisition import fetch_era5_data_progressive
+                    from ...utils.era5_api import fetch_era5_data_progressive
                     ds = await fetch_era5_data_progressive(
                         target_datetimes, cache_dir=Path(cache_dir_str), cache_only=True
                     )
@@ -106,7 +126,11 @@ async def _get_era5_truth(task: WeatherTask, run_id: int, gfs_init, leads: list[
             except Exception:
                 pass
     if ds is not None:
+        # Add to cache with LRU eviction
+        if key not in _era5_truth_cache:
+            _era5_truth_cache_order.append(key)
         _era5_truth_cache[key] = ds
+        _cleanup_era5_cache()  # Evict old entries to prevent memory bloat
     return ds
 
 

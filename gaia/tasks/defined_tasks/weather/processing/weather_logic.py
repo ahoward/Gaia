@@ -4080,6 +4080,31 @@ async def calculate_era5_miner_score(
                         f"[FinalScore] Miner {miner_hotkey} V:{var_key} L:{int(lead_hours)}h RMSE:{current_metrics.get('rmse', np.nan):.2f} ACC:{current_metrics.get('acc', np.nan):.3f} SKILL:{skill_score_log_str}"
                     )
                     
+                    # MEMORY CLEANUP: Delete intermediate arrays after scoring this variable
+                    # These can be 100s of MB each and accumulate across variables
+                    try:
+                        for _temp_var in [
+                            'miner_var_da_unaligned', 'truth_var_da_unaligned', 'miner_var_da_selected',
+                            'truth_var_da_selected', 'miner_var_da_std', 'truth_var_da_std',
+                            'miner_var_da_aligned', 'truth_var_da_final', 'climatology_var_da_raw',
+                            'climatology_var_da_selected', 'climatology_var_da_std', 'climatology_da_aligned',
+                            'climatology_acc_input', 'miner_acc_input', 'truth_acc_input',
+                            'forecast_bc_da', 'gfs_var_da_unaligned', 'gfs_var_da_selected',
+                            'gfs_var_da_std', 'gfs_var_da_aligned', 'miner_vals_np',
+                            'climatology_skill_input', 'clim_var_to_interpolate',
+                        ]:
+                            if _temp_var in dir():
+                                try:
+                                    _obj = eval(_temp_var)
+                                    if hasattr(_obj, 'close'):
+                                        _obj.close()
+                                except Exception:
+                                    pass
+                        # Force immediate cleanup
+                        gc.collect()
+                    except Exception:
+                        pass
+                    
                     # Finalize and append component scores
                     from ..weather_scoring.scoring import VARIABLE_WEIGHTS
                     base_variable_weight = VARIABLE_WEIGHTS.get(var_name, 0.0)
@@ -4182,6 +4207,32 @@ async def calculate_era5_miner_score(
                         }
                     }
                     all_metrics_for_db.append(error_metric_row)
+            
+            # MEMORY CLEANUP: After processing all variables for this lead time
+            # Clean up lead time slices to prevent memory accumulation across lead times
+            try:
+                # Close and delete lead time dataset slices
+                if miner_forecast_lead_slice is not None:
+                    if hasattr(miner_forecast_lead_slice, 'close'):
+                        miner_forecast_lead_slice.close()
+                    del miner_forecast_lead_slice
+                    miner_forecast_lead_slice = None
+                if era5_truth_lead_slice is not None:
+                    if hasattr(era5_truth_lead_slice, 'close'):
+                        era5_truth_lead_slice.close()
+                    del era5_truth_lead_slice
+                    era5_truth_lead_slice = None
+                if gfs_op_lead_slice is not None:
+                    if hasattr(gfs_op_lead_slice, 'close'):
+                        gfs_op_lead_slice.close()
+                    del gfs_op_lead_slice
+                    gfs_op_lead_slice = None
+                # Force garbage collection after each lead time
+                gc.collect()
+                logger.debug(f"[FinalScore] Cleaned up lead time {valid_time_dt} memory")
+            except Exception as _lead_cleanup_err:
+                logger.debug(f"[FinalScore] Lead time cleanup error: {_lead_cleanup_err}")
+                
     finally:
         if miner_forecast_ds:
             try:
