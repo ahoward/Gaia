@@ -4551,6 +4551,18 @@ class WeatherTask(Task, WeatherTaskHardeningMixin):
             f"{update.operation}_{getattr(self, 'current_job_id', 'system')}"
         )
         self.current_operations[operation_key] = update
+        
+        # MEMORY OPTIMIZATION: Clean up completed operations to prevent unbounded growth
+        if update.progress >= 1.0 or update.status == "completed":
+            # Remove this operation after emitting (it's done)
+            self.current_operations.pop(operation_key, None)
+        
+        # Also limit total size - evict oldest if too many
+        if len(self.current_operations) > 50:
+            # Remove entries until we're at 30
+            keys_to_remove = list(self.current_operations.keys())[:-30]
+            for key in keys_to_remove:
+                self.current_operations.pop(key, None)
 
         # Log progress
         if update.bytes_downloaded and update.bytes_total:

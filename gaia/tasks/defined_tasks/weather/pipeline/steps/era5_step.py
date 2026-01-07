@@ -35,10 +35,11 @@ class DataNotReadyError(Exception):
 
 
 # Lightweight in-process cache for ERA5 truth per (run_id, leads)
-# Limited to MAX_ERA5_CACHE_ENTRIES to prevent unbounded memory growth
+# MEMORY OPTIMIZATION: Reduced from 3 to 2 entries to save ~1-2GB RAM
+# Each ERA5 dataset is ~1-2GB, so 2 entries = 2-4GB max cache
 _era5_truth_cache: Dict[Tuple[int, Tuple[int, ...]], Any] = {}
 _era5_truth_cache_order: list = []  # Track insertion order for LRU eviction
-MAX_ERA5_CACHE_ENTRIES = 3  # Keep only 3 most recent run datasets (~1-2GB each)
+MAX_ERA5_CACHE_ENTRIES = 2  # Keep only 2 most recent run datasets (reduced from 3)
 
 
 def _cleanup_era5_cache():
@@ -185,13 +186,52 @@ async def run_item(
         )
         return False
     # Gate ERA5 scoring on verified manifest to prevent TOCTOU swaps
+    # CRITICAL: Verification failure is PERMANENT - mark as failed and stop retrying
     try:
-        if not bool(resp.get("verification_passed")) or resp.get("status") != "verified_manifest_store_opened":
+        resp_status = resp.get("status", "")
+        verification_passed = bool(resp.get("verification_passed"))
+        
+        # Check for permanent failure states - these should NOT be retried
+        permanent_failure_statuses = {
+            "verification_failed", "error", "failed", "miner_offline", 
+            "miner_not_found", "timeout", "invalid_response"
+        }
+        
+        if resp_status in permanent_failure_statuses or not verification_passed:
             logger.warning(
-                f"[ERA5] Run {run_id} Miner {miner_uid}: Skipping ERA5 scoring - manifest not verified (verification_passed={resp.get('verification_passed')}, status={resp.get('status')})"
+                f"[ERA5] Run {run_id} Miner {miner_uid}: Skipping ERA5 scoring - miner in permanent failure state "
+                f"(verification_passed={verification_passed}, status={resp_status}). Marking step as failed."
             )
+            # Mark ALL era5 steps for this miner as permanently failed to prevent more job creation
+            # Build JSON in Python to avoid asyncpg type inference issues with jsonb_build_object
+            import json as _json
+            error_obj = {
+                "reason": "verification_failed",
+                "miner_status": resp_status,
+                "verification_passed": verification_passed
+            }
+            await db.execute(
+                """
+                UPDATE weather_forecast_steps 
+                SET status = 'failed', 
+                    error_json = :error_json::jsonb
+                WHERE run_id = :rid AND miner_uid = :uid AND step_name = 'era5'
+                  AND status NOT IN ('completed', 'failed')
+                """,
+                {"rid": run_id, "uid": miner_uid, "error_json": _json.dumps(error_obj)}
+            )
+            return True  # Return True to COMPLETE the job and stop retries
+            
+        # Also check for valid status (should be verified_manifest_store_opened for ERA5 scoring)
+        if resp_status != "verified_manifest_store_opened" and resp_status != "forecast_ready":
+            logger.warning(
+                f"[ERA5] Run {run_id} Miner {miner_uid}: Unexpected status '{resp_status}' for ERA5 scoring. "
+                f"Expected 'verified_manifest_store_opened' or 'forecast_ready'."
+            )
+            # This might be a transient state, allow retry but log it
             return False
-    except Exception:
+    except Exception as e:
+        logger.error(f"[ERA5] Run {run_id} Miner {miner_uid}: Error checking verification status: {e}")
         return False
 
     run = await db.fetch_one(
@@ -201,6 +241,28 @@ async def run_item(
     if not run or not run.get("gfs_init_time_utc"):
         return False
     gfs_init = run["gfs_init_time_utc"]
+    
+    # Check if run is too old for ERA5 scoring (ERA5 scoring window is ~15 days from gfs_init)
+    # After the last lead time (240h = 10 days) + ERA5 delay (5 days) = 15 days max
+    now_utc = datetime.now(timezone.utc)
+    run_age_days = (now_utc - gfs_init).total_seconds() / 86400
+    era5_max_age_days = 20  # 10 days forecast + 5 days ERA5 delay + 5 days buffer
+    
+    if run_age_days > era5_max_age_days:
+        logger.warning(
+            f"[ERA5] Run {run_id} Miner {miner_uid}: Run too old ({run_age_days:.1f} days > {era5_max_age_days} days). "
+            f"Skipping ERA5 scoring - outside scoring window."
+        )
+        # Mark step as failed permanently
+        await db.execute(
+            """
+            UPDATE weather_forecast_steps 
+            SET status = 'failed', error_json = '{"reason": "run_too_old"}'::jsonb
+            WHERE run_id = :rid AND miner_uid = :uid AND step_name = 'era5'
+            """,
+            {"rid": run_id, "uid": miner_uid}
+        )
+        return True  # Complete job to stop retries
     leads: list[int] = task.config.get(
         "final_scoring_lead_hours", [24, 48, 72, 96, 120, 144, 168, 192, 216, 240]
     )

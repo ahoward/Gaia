@@ -2504,6 +2504,12 @@ async def cleanup_worker(task_instance: "WeatherTask"):
                     if deleted_steps:
                         logger.info(f"[CleanupWorker] Deleted {deleted_steps} old weather_forecast_steps (> {step_retention_days} days) not in active statuses.")
 
+                    # Mark stale runs where GFS data has expired (NOMADS only retains ~10 days)
+                    gfs_retention_days = int(task_instance.config.get("gfs_cache_retention_days", 7))
+                    stale_runs = await task_instance.db_manager.cleanup_stale_weather_runs(gfs_retention_days=gfs_retention_days)
+                    if stale_runs:
+                        logger.info(f"[CleanupWorker] Marked {stale_runs} weather runs as stale (GFS data > {gfs_retention_days} days old).")
+
                 except Exception as e_db:
                     logger.error(
                         f"[CleanupWorker] Error during database cleanup: {e_db}",

@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import multiprocessing as mp
-from typing import Optional, Dict, Any
+import time
+from typing import Optional, Dict, Any, Tuple
 import sqlalchemy as sa
 
 from gaia.validator.database.validator_database_manager import ValidatorDatabaseManager
@@ -11,6 +12,14 @@ from gaia.validator.database.validator_database_manager import ValidatorDatabase
 # Use custom logger for consistency and proper formatting
 from gaia.utils.custom_logger import get_logger
 logger = get_logger(__name__)
+
+# PERFORMANCE: Use optimized JSON library (orjson if available)
+try:
+    from gaia.utils.performance import loads as json_loads, dumps as json_dumps
+except ImportError:
+    import json
+    json_loads = json.loads
+    json_dumps = json.dumps
 from gaia.tasks.defined_tasks.weather.pipeline.scheduler import MinerWorkScheduler
 from gaia.tasks.defined_tasks.weather.weather_task import WeatherTask
 from gaia.tasks.defined_tasks.weather.pipeline.steps import day1_step, era5_step
@@ -32,6 +41,226 @@ from pathlib import Path
 # verification removed
 DB_PAUSE_LOCK_KEY: int = 746227728439  # Must match AutoSyncManager.DB_PAUSE_LOCK_KEY
 AUTOSYNC_LOCK_FILE: str = "/tmp/gaia_autosync_lock"
+
+# PERFORMANCE OPTIMIZATION: TTL cache for node_table lookups
+# This avoids repeated DB queries for the same miner existence check
+_node_table_cache: Dict[Tuple[int, str], Tuple[float, bool]] = {}
+_NODE_TABLE_CACHE_TTL = 60  # seconds - miners don't change that fast
+_NODE_TABLE_CACHE_MAX_ENTRIES = 500  # Limit cache size
+
+
+async def _check_miner_exists_cached(
+    db: ValidatorDatabaseManager, miner_uid: int, miner_hotkey: str
+) -> bool:
+    """Check if miner exists in node_table with TTL caching.
+    
+    Returns True if miner exists, False otherwise.
+    """
+    global _node_table_cache
+    cache_key = (miner_uid, miner_hotkey)
+    now = time.time()
+    
+    # Check cache first
+    if cache_key in _node_table_cache:
+        cached_time, cached_result = _node_table_cache[cache_key]
+        if now - cached_time < _NODE_TABLE_CACHE_TTL:
+            return cached_result
+    
+    # Query database
+    try:
+        exists_row = await db.fetch_one(
+            "SELECT 1 FROM node_table WHERE uid = :uid AND hotkey = :hk",
+            {"uid": miner_uid, "hk": miner_hotkey},
+        )
+        result = exists_row is not None
+    except Exception:
+        # On error, return True to avoid false negatives
+        result = True
+    
+    # Store in cache
+    _node_table_cache[cache_key] = (now, result)
+    
+    # Periodic cleanup: remove old entries
+    if len(_node_table_cache) > _NODE_TABLE_CACHE_MAX_ENTRIES:
+        # Remove entries older than TTL
+        keys_to_remove = [
+            k for k, (t, _) in _node_table_cache.items() 
+            if now - t > _NODE_TABLE_CACHE_TTL
+        ]
+        for k in keys_to_remove:
+            _node_table_cache.pop(k, None)
+        
+        # If still too large, remove oldest 20%
+        if len(_node_table_cache) > _NODE_TABLE_CACHE_MAX_ENTRIES:
+            sorted_entries = sorted(_node_table_cache.items(), key=lambda x: x[1][0])
+            for k, _ in sorted_entries[:len(sorted_entries) // 5]:
+                _node_table_cache.pop(k, None)
+    
+    return result
+
+
+def invalidate_node_table_cache_for_uid(uid: int) -> None:
+    """Invalidate all cache entries for a given UID (e.g., on hotkey change)."""
+    global _node_table_cache
+    keys_to_remove = [k for k in _node_table_cache if k[0] == uid]
+    for k in keys_to_remove:
+        _node_table_cache.pop(k, None)
+
+
+# PERFORMANCE OPTIMIZATION: Cache worker process name at startup
+# Avoids repeated multiprocessing.current_process() calls and regex parsing
+_cached_worker_name: Optional[str] = None
+_cached_worker_index: Optional[int] = None
+_cached_worker_total: Optional[int] = None
+_worker_name_initialized: bool = False
+
+
+def _get_worker_name() -> str:
+    """Get the cached worker process name, initializing on first call."""
+    global _cached_worker_name, _worker_name_initialized
+    if not _worker_name_initialized:
+        _init_worker_name()
+    return _cached_worker_name or "weather-w/1"
+
+
+def _get_worker_index() -> Optional[int]:
+    """Get the cached worker index (1-based), or None if not parseable."""
+    global _cached_worker_index, _worker_name_initialized
+    if not _worker_name_initialized:
+        _init_worker_name()
+    return _cached_worker_index
+
+
+def _init_worker_name() -> None:
+    """Initialize cached worker name and parse index from it. Called once per process."""
+    global _cached_worker_name, _cached_worker_index, _cached_worker_total, _worker_name_initialized
+    
+    if _worker_name_initialized:
+        return
+    
+    try:
+        pname = mp.current_process().name if mp.current_process() else ""
+    except Exception:
+        pname = ""
+    
+    _cached_worker_name = pname if pname else "weather-w/1"
+    
+    # Parse worker index from name (e.g., "worker-1/5" or "[WORKER 1/5]")
+    try:
+        m = re.search(r"(?i)\bworker[\-\s_]*([0-9]+)\s*/\s*([0-9]+)\b", pname or "")
+        if m:
+            _cached_worker_index = int(m.group(1))
+            _cached_worker_total = int(m.group(2))
+        elif "worker" in (pname or "").lower() and "/" in (pname or ""):
+            # Legacy fallback
+            tail = (pname.lower().split("worker", 1)[1]).lstrip(" -_/")
+            parts = tail.split("/", 1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].split("/", 1)[0].isdigit():
+                _cached_worker_index = int(parts[0])
+                _cached_worker_total = int(parts[1].split("/", 1)[0])
+    except Exception:
+        pass
+    
+    _worker_name_initialized = True
+    logger.debug(f"Worker name initialized: name={_cached_worker_name}, index={_cached_worker_index}")
+
+
+# PERFORMANCE OPTIMIZATION: Track in-flight job locally instead of DB query
+# This avoids querying the database on every process_one() call
+# Safety: Falls back to DB query periodically and on startup
+_current_inflight_job_id: Optional[int] = None
+_inflight_job_claimed_at: float = 0.0  # Timestamp when job was claimed
+_INFLIGHT_MAX_AGE_SECONDS = 600  # 10 minutes - if local tracking is older, verify with DB
+_inflight_db_check_count: int = 0  # Count calls to decide when to do DB verification
+_INFLIGHT_DB_CHECK_INTERVAL = 50  # Check DB every N calls as safety net
+
+
+def _mark_job_inflight(job_id: Optional[int]) -> None:
+    """Mark a job as in-flight for this worker."""
+    global _current_inflight_job_id, _inflight_job_claimed_at
+    _current_inflight_job_id = job_id
+    _inflight_job_claimed_at = time.time() if job_id else 0.0
+
+
+def _clear_inflight_job() -> None:
+    """Clear the in-flight job marker when job completes."""
+    global _current_inflight_job_id, _inflight_job_claimed_at
+    _current_inflight_job_id = None
+    _inflight_job_claimed_at = 0.0
+
+
+def _has_inflight_job() -> bool:
+    """Check if there's a job currently in-flight for this worker.
+    
+    Safety: If local tracking indicates a job but it's very old,
+    assume worker may have crashed/restarted and tracking is stale.
+    """
+    global _current_inflight_job_id, _inflight_job_claimed_at
+    
+    if _current_inflight_job_id is None:
+        return False
+    
+    # Safety check: if tracking is very old, assume it's stale
+    # This handles the case where a worker crashed mid-job and restarted
+    # The job's DB lease will have expired, so it's safe to claim new work
+    age = time.time() - _inflight_job_claimed_at
+    if age > _INFLIGHT_MAX_AGE_SECONDS:
+        logger.warning(
+            f"[InFlightSafety] Local in-flight job {_current_inflight_job_id} is {age:.0f}s old, "
+            f"assuming stale from previous crash/restart - clearing"
+        )
+        _clear_inflight_job()
+        return False
+    
+    return True
+
+
+async def _verify_inflight_with_db(db: ValidatorDatabaseManager, worker_name: str) -> bool:
+    """Fallback: Verify with DB if there's actually an in-progress job for this worker.
+    
+    Used periodically as a safety net to catch any state inconsistencies.
+    Returns True if there's an active job, False otherwise.
+    """
+    global _inflight_db_check_count
+    _inflight_db_check_count += 1
+    
+    # Only check DB periodically to avoid defeating the optimization
+    if _inflight_db_check_count % _INFLIGHT_DB_CHECK_INTERVAL != 0:
+        return _has_inflight_job()
+    
+    try:
+        row = await db.fetch_one(
+            """
+            SELECT id FROM validator_jobs
+            WHERE claimed_by = :w AND status = 'in_progress' AND lease_expires_at > NOW()
+            LIMIT 1
+            """,
+            {"w": worker_name},
+        )
+        db_has_job = row is not None
+        local_has_job = _current_inflight_job_id is not None
+        
+        # Reconcile any mismatch
+        if db_has_job and not local_has_job:
+            # DB shows job but local doesn't - this shouldn't happen normally
+            # Could be from a previous crash; the job will expire naturally
+            logger.warning(
+                f"[InFlightSafety] DB shows in-progress job for {worker_name} but local tracking is empty. "
+                f"Job will expire naturally via lease_expires_at."
+            )
+        elif local_has_job and not db_has_job:
+            # Local shows job but DB doesn't - job may have been force-released or expired
+            logger.info(
+                f"[InFlightSafety] Local tracking shows job {_current_inflight_job_id} but DB shows none. "
+                f"Clearing stale local tracking."
+            )
+            _clear_inflight_job()
+            return False
+        
+        return db_has_job
+    except Exception as e:
+        logger.debug(f"[InFlightSafety] DB verification failed: {e}, using local tracking")
+        return _has_inflight_job()
 
 
 async def _autosync_startup_barrier(db: ValidatorDatabaseManager) -> bool:
@@ -65,6 +294,44 @@ async def _autosync_startup_barrier(db: ValidatorDatabaseManager) -> bool:
     except Exception:
         return False
 
+
+
+async def _handle_stats_job(job: Dict[str, Any], db: ValidatorDatabaseManager, validator: Optional[Any]) -> bool:
+    """Handle stats.* jobs uniformly for normal and utility workers."""
+    try:
+        logger.info(
+            f"claimed job id={job.get('id')} type={job.get('job_type')} run_id={job.get('run_id')} miner_uid={job.get('miner_uid')}"
+        )
+    except Exception:
+        pass
+
+    try:
+        jtype = job.get("job_type")
+        if jtype == "stats.aggregate":
+            from gaia.tasks.defined_tasks.weather.pipeline.steps.aggregate_step import run_miner_aggregation
+            ok = await run_miner_aggregation(db, validator=validator)
+            if ok:
+                await db.complete_validator_job(job["id"], result={"ok": True})
+            else:
+                await db.fail_validator_job(job["id"], "stats aggregate failed")
+            return ok
+        elif jtype == "stats.subnet_snapshot":
+            from gaia.tasks.defined_tasks.weather.pipeline.steps.aggregate_step import compute_subnet_stats
+            try:
+                snapshot = await compute_subnet_stats(db)
+                logger.info(f"[SubnetSnapshot] active_miners={snapshot.get('active_miners')}, avg_forecast_score={snapshot.get('avg_forecast_score')}")
+                await db.complete_validator_job(job["id"], result={"ok": True})
+                return True
+            except Exception as e:
+                logger.error(f"compute_subnet_stats failed: {e}", exc_info=True)
+                await db.fail_validator_job(job["id"], "stats snapshot failed")
+                return False
+        else:
+            await db.fail_validator_job(job["id"], "unknown stats job")
+            return False
+    except Exception as e:
+        await db.fail_validator_job(job["id"], f"exception: {e}")
+        return False
 
 
 async def _handle_metagraph_job(job: Dict[str, Any], db: ValidatorDatabaseManager, validator: Optional[Any]) -> bool:
@@ -106,9 +373,8 @@ async def _handle_miners_job(job: Dict[str, Any], db: ValidatorDatabaseManager, 
         if j == "miners.poll_inference_status":
             payload = job.get("payload") or {}
             if isinstance(payload, str):
-                import json as _json
                 try:
-                    payload = _json.loads(payload)
+                    payload = json_loads(payload)
                 except Exception:
                     payload = {}
             run_id = payload.get("run_id")
@@ -117,15 +383,9 @@ async def _handle_miners_job(job: Dict[str, Any], db: ValidatorDatabaseManager, 
             miner_hotkey = payload.get("miner_hotkey")
             if response_id and miner_hotkey:
                 # Hard cancel if miner no longer exists in node_table (deregistered or hotkey changed)
-                try:
-                    # Require BOTH uid and hotkey to match the same row; OR may pass during hotkey churn
-                    exists_row = await db.fetch_one(
-                        "SELECT 1 FROM node_table WHERE uid = :uid AND hotkey = :hk",
-                        {"uid": miner_uid, "hk": miner_hotkey},
-                    )
-                except Exception:
-                    exists_row = None
-                if not exists_row:
+                # Use cached lookup for performance
+                miner_exists = await _check_miner_exists_cached(db, miner_uid, miner_hotkey)
+                if not miner_exists:
                     logger.warning(
                         f"[miners.poll_inference_status] Miner not found in node_table (uid={miner_uid}, hk={str(miner_hotkey)[:8]}), cancelling poll job {job.get('id')}"
                     )
@@ -328,29 +588,12 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
         pass
     # Convert pending/retry steps in weather_forecast_steps into validator_jobs (single worker via advisory lock)
     # Throttle: only one designated worker (index 1) performs this, and at a limited cadence
+    # OPTIMIZED: Use cached worker name/index instead of parsing on every call
+    _pname = _get_worker_name()
+    _worker_idx = _get_worker_index()
     try:
-        import multiprocessing as _mp
-        _pname = _mp.current_process().name if _mp.current_process() else ""
-        should_enqueue_steps = True
-        try:
-            _idx: Optional[int] = None
-            _total: Optional[int] = None
-            m = re.search(r"(?i)\bworker[\-\s_]*([0-9]+)\s*/\s*([0-9]+)\b", _pname or "")
-            if m:
-                _idx = int(m.group(1))
-                _total = int(m.group(2))
-            else:
-                # Legacy fallback: any 'worker' token with slash
-                if "worker" in (_pname or "").lower() and "/" in (_pname or ""):
-                    tail = (_pname.lower().split("worker", 1)[1]).lstrip(" -_/")
-                    parts = tail.split("/", 1)
-                    if len(parts) == 2 and parts[0].isdigit() and parts[1].split("/",1)[0].isdigit():
-                        _idx = int(parts[0])
-                        _total = int(parts[1].split("/",1)[0])
-            if _idx is not None and _idx != 1:
-                should_enqueue_steps = False
-        except Exception:
-            pass
+        # Only worker index 1 enqueues step jobs
+        should_enqueue_steps = _worker_idx is None or _worker_idx == 1
         if should_enqueue_steps:
             from datetime import datetime as _dt, timezone as _tz, timedelta as _td
             interval_s = 60
@@ -378,12 +621,7 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
     except Exception:
         pass
     # Prefer generic queue if available
-    # Use the actual worker process name as claimed_by to avoid all showing weather-w/1
-    try:
-        import multiprocessing as _mp
-        _pname = _mp.current_process().name if _mp.current_process() else "weather-w/1"
-    except Exception:
-        _pname = "weather-w/1"
+    # Use the cached worker process name as claimed_by (already set via _get_worker_name above)
     # Only respect explicit utility-only flag; no implicit worker-1 special-casing
     skip_weather = False
     try:
@@ -393,20 +631,12 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
     except Exception:
         skip_weather = False
     # Enforce single in-flight job per worker: only claim when none is active
+    # OPTIMIZED: Use local tracking with periodic DB verification for safety
     job = None
     if not skip_weather:
-        try:
-            inflight = await db.fetch_one(
-                """
-                SELECT 1 FROM validator_jobs
-                WHERE claimed_by = :w AND status = 'in_progress' AND lease_expires_at > NOW()
-                LIMIT 1
-                """,
-                {"w": _pname},
-            )
-        except Exception:
-            inflight = None
-        if not inflight:
+        # Use local tracking with periodic DB verification as safety net
+        has_inflight = await _verify_inflight_with_db(db, _pname)
+        if not has_inflight:
             # Also guard against legacy claimed_by names that lacked brackets/prefixing in older builds
             legacy_name = _pname
             try:
@@ -417,6 +647,8 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                 legacy_name = _pname
             job = await db.claim_validator_job(worker_name=_pname, job_type_prefix="weather.", is_utility_worker=False, legacy_worker_name=legacy_name)
     if job:
+        # Mark job as in-flight for local tracking (avoids DB queries)
+        _mark_job_inflight(job.get("id"))
         # Track current job for graceful shutdown release
         try:
             import gaia.tasks.defined_tasks.weather.pipeline.worker_main as _wm
@@ -447,10 +679,8 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
             jtype = job.get("job_type")
             payload = job.get("payload") or {}
             if isinstance(payload, str):
-                import json as _json
-
                 try:
-                    payload = _json.loads(payload)
+                    payload = json_loads(payload)
                 except Exception:
                     payload = {}
             # Hard stop: utility-only worker must not process weather jobs even if claimed
@@ -554,14 +784,9 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                     except Exception:
                         pass
                     # Guard: ensure uid-hotkey pair still exists (deregistration/hotkey change)
-                    try:
-                        exists_row = await db.fetch_one(
-                            "SELECT 1 FROM node_table WHERE uid = :uid AND hotkey = :hk",
-                            {"uid": int(muid), "hk": str(mhk)},
-                        )
-                    except Exception:
-                        exists_row = None
-                    if not exists_row:
+                    # Use cached lookup for performance
+                    miner_exists = await _check_miner_exists_cached(db, int(muid), str(mhk))
+                    if not miner_exists:
                         logger.warning(
                             f"[weather.query_miner] Miner not found in node_table (uid={muid}, hk={str(mhk)[:8]}), cancelling query job {job.get('id')}"
                         )
@@ -726,7 +951,6 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                     )
                     
                     # Update forecast metadata for all miners
-                    import json
                     from datetime import timedelta
                     
                     # Get GFS init time from the run
@@ -768,7 +992,7 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                             {
                                 "run_id": rid,
                                 "forecast_type": forecast_type,
-                                "input_sources": json.dumps(input_sources)
+                                "input_sources": json_dumps(input_sources)
                             }
                         )
                     await db.complete_validator_job(job["id"], result={"ok": True})
@@ -811,15 +1035,9 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                             {"rid": payload["response_id"]},
                         )
                         miner_hotkey = row and row.get("miner_hotkey")
-                    # Guard: ensure uid-hotkey pair still valid
-                    try:
-                        exists_row = await db.fetch_one(
-                            "SELECT 1 FROM node_table WHERE uid = :uid AND hotkey = :hk",
-                            {"uid": int(payload["miner_uid"]), "hk": str(miner_hotkey or "")},
-                        )
-                    except Exception:
-                        exists_row = None
-                    if not exists_row:
+                    # Guard: ensure uid-hotkey pair still valid (use cached lookup)
+                    miner_exists = await _check_miner_exists_cached(db, int(payload["miner_uid"]), str(miner_hotkey or ""))
+                    if not miner_exists:
                         logger.warning(
                             f"[weather.day1] Miner not found in node_table (uid={payload['miner_uid']}, hk={str(miner_hotkey)[:8]}), cancelling job {job.get('id')}"
                         )
@@ -877,15 +1095,9 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                             {"rid": payload["response_id"]},
                         )
                         miner_hotkey = row and row.get("miner_hotkey")
-                    # Guard: ensure uid-hotkey pair still valid
-                    try:
-                        exists_row = await db.fetch_one(
-                            "SELECT 1 FROM node_table WHERE uid = :uid AND hotkey = :hk",
-                            {"uid": int(payload["miner_uid"]), "hk": str(miner_hotkey or "")},
-                        )
-                    except Exception:
-                        exists_row = None
-                    if not exists_row:
+                    # Guard: ensure uid-hotkey pair still valid (use cached lookup)
+                    miner_exists = await _check_miner_exists_cached(db, int(payload["miner_uid"]), str(miner_hotkey or ""))
+                    if not miner_exists:
                         logger.warning(
                             f"[weather.era5] Miner not found in node_table (uid={payload['miner_uid']}, hk={str(miner_hotkey)[:8]}), cancelling job {job.get('id')}"
                         )
@@ -953,48 +1165,20 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                 await db.complete_validator_job(job["id"], result={"ok": True})
             else:
                 await db.fail_validator_job(job["id"], "step returned False", schedule_retry_in_seconds=900)
+            _clear_inflight_job()  # Clear in-flight tracking on completion
             return ok
         except Exception as e:
             await db.fail_validator_job(job["id"], f"exception: {e}")
+            _clear_inflight_job()  # Clear in-flight tracking on error
             return False
+        finally:
+            # Ensure in-flight tracking is cleared even on unexpected paths
+            _clear_inflight_job()
 
     # Try non-weather utility queues next: stats → metagraph → miners → era5 → ops
     job = await db.claim_validator_job(worker_name=_pname, job_type_prefix="stats.", is_utility_worker=False)
     if job:
-        try:
-            try:
-                logger.info(
-                    f"claimed job id={job.get('id')} type={job.get('job_type')} run_id={job.get('run_id')} miner_uid={job.get('miner_uid')}"
-                )
-            except Exception:
-                pass
-            j = job.get("job_type")
-            if j == "stats.aggregate":
-                from gaia.tasks.defined_tasks.weather.pipeline.steps.aggregate_step import run_miner_aggregation
-
-                ok = await run_miner_aggregation(db, validator=validator)
-            elif j == "stats.subnet_snapshot":
-                from gaia.tasks.defined_tasks.weather.pipeline.steps.aggregate_step import compute_subnet_stats
-                try:
-                    snapshot = await compute_subnet_stats(db)
-                    try:
-                        logger.info(f"[SubnetSnapshot] active_miners={snapshot.get('active_miners')}, avg_forecast_score={snapshot.get('avg_forecast_score')}")
-                    except Exception:
-                        pass
-                    ok = True
-                except Exception as e:
-                    logger.error(f"compute_subnet_stats failed: {e}", exc_info=True)
-                    ok = False
-            else:
-                ok = False
-            if ok:
-                await db.complete_validator_job(job["id"], result={"ok": True})
-            else:
-                await db.fail_validator_job(job["id"], "unknown stats job")
-            return ok
-        except Exception as e:
-            await db.fail_validator_job(job["id"], f"exception: {e}")
-            return False
+        return await _handle_stats_job(job, db, validator)
 
     job = await db.claim_validator_job(worker_name=_pname, job_type_prefix="metagraph.", is_utility_worker=False)
     if job:
@@ -1308,17 +1492,11 @@ async def process_one_utility(db: ValidatorDatabaseManager, validator: Optional[
         except Exception:
             pass
         # Only worker-1 does periodic step enqueues
+        # OPTIMIZED: Use cached worker name/index
+        _pname = _get_worker_name()
+        _worker_idx = _get_worker_index()
         try:
-            import multiprocessing as _mp
-            _pname = _mp.current_process().name if _mp.current_process() else ""
-            should_enqueue_steps = True
-            try:
-                if "worker-" in _pname and "/" in _pname:
-                    _idx = int(_pname.split("worker-")[1].split("/")[0])
-                    if _idx != 1:
-                        should_enqueue_steps = False
-            except Exception:
-                pass
+            should_enqueue_steps = _worker_idx is None or _worker_idx == 1
             if should_enqueue_steps:
                 from datetime import datetime as _dt, timezone as _tz, timedelta as _td
                 interval_s = 60
@@ -1346,14 +1524,7 @@ async def process_one_utility(db: ValidatorDatabaseManager, validator: Optional[
         except Exception:
             pass
 
-        # STRICT: Never claim weather.*
-        _pname = None
-        try:
-            import multiprocessing as _mp
-            _pname = _mp.current_process().name if _mp.current_process() else "utility"
-        except Exception:
-            _pname = "utility"
-
+        # STRICT: Never claim weather.* - _pname already set above via _get_worker_name()
         # Claim only queues this utility worker actually handles
         for prefix in ("stats.", "metagraph.", "miners."):
             job = await db.claim_validator_job(worker_name=_pname, job_type_prefix=prefix, is_utility_worker=True)
@@ -1371,9 +1542,8 @@ async def process_one_utility(db: ValidatorDatabaseManager, validator: Optional[
                     jtype = job.get("job_type")
                     payload = job.get("payload") or {}
                     if isinstance(payload, str):
-                        import json as _json
                         try:
-                            payload = _json.loads(payload)
+                            payload = json_loads(payload)
                         except Exception:
                             payload = {}
                     # Fast path: if somehow a weather.* slips in, release it
@@ -1387,29 +1557,8 @@ async def process_one_utility(db: ValidatorDatabaseManager, validator: Optional[
                             await db.fail_validator_job(job["id"], "utility-only release", schedule_retry_in_seconds=2)
                         return True
 
-                    if jtype == "stats.aggregate":
-                        from gaia.tasks.defined_tasks.weather.pipeline.steps.aggregate_step import run_miner_aggregation
-
-                        ok = await run_miner_aggregation(db, validator=validator)
-                        if ok:
-                            await db.complete_validator_job(job["id"], result={"ok": True})
-                        else:
-                            await db.fail_validator_job(job["id"], "stats aggregate failed")
-                        return ok
-                    if jtype == "stats.subnet_snapshot":
-                        from gaia.tasks.defined_tasks.weather.pipeline.steps.aggregate_step import compute_subnet_stats
-                        try:
-                            snapshot = await compute_subnet_stats(db)
-                            try:
-                                logger.info(f"[SubnetSnapshot] active_miners={snapshot.get('active_miners')}, avg_forecast_score={snapshot.get('avg_forecast_score')}")
-                            except Exception:
-                                pass
-                            await db.complete_validator_job(job["id"], result={"ok": True})
-                            return True
-                        except Exception as err:
-                            logger.error(f"compute_subnet_stats failed: {err}", exc_info=True)
-                            await db.fail_validator_job(job["id"], "stats snapshot failed")
-                            return False
+                    if isinstance(jtype, str) and jtype.startswith("stats."):
+                        return await _handle_stats_job(job, db, validator)
                     if isinstance(jtype, str) and jtype.startswith("metagraph."):
                         return await _handle_metagraph_job(job, db, validator)
                     if isinstance(jtype, str) and jtype.startswith("miners."):

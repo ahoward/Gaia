@@ -48,6 +48,156 @@ from ..weather_scoring.metrics import (
 from gaia.utils.custom_logger import get_logger
 from ..weather_scoring.scoring import VARIABLE_WEIGHTS
 import sqlalchemy as sa
+
+
+# =============================================================================
+# DIMENSION NORMALIZATION UTILITIES
+# Ensures consistent dimension ordering across all xarray DataArrays for safe
+# broadcasting and metric calculations. This is critical because:
+# 1. Different data sources use different dimension names (level vs pressure_level)
+# 2. Dimension order varies (miner might send (lat,lon,level), truth has (level,lat,lon))
+# 3. Operations like np.where fail if shapes don't match element-wise
+# =============================================================================
+
+# Canonical dimension names - all aliases are mapped to these
+DIM_ALIASES = {
+    # Pressure level dimension
+    "level": "pressure_level",
+    "lev": "pressure_level", 
+    "plev": "pressure_level",
+    "isobaricInhPa": "pressure_level",
+    # Latitude dimension
+    "latitude": "lat",
+    # Longitude dimension  
+    "longitude": "lon",
+    # Time dimension
+    "valid_time": "time",
+    "forecast_time": "time",
+}
+
+# Canonical dimension order for 2D (surface) and 3D (pressure level) data
+CANONICAL_ORDER_2D = ("lat", "lon")
+CANONICAL_ORDER_3D = ("pressure_level", "lat", "lon")
+
+
+def normalize_dims(da: xr.DataArray, name: str = "data") -> xr.DataArray:
+    """Normalize dimension names and ordering for consistent broadcasting.
+    
+    This function:
+    1. Renames dimension aliases to canonical names (e.g., 'level' -> 'pressure_level')
+    2. Transposes to canonical dimension order
+    3. Preserves data integrity - only reorders, never drops/adds dimensions
+    
+    Args:
+        da: xarray DataArray to normalize
+        name: Name for logging purposes
+        
+    Returns:
+        Normalized DataArray with canonical dimension names and order
+    """
+    if da is None:
+        return None
+        
+    logger = get_logger(__name__)
+    original_dims = da.dims
+    
+    # Step 1: Rename dimension aliases to canonical names
+    rename_map = {}
+    for dim in da.dims:
+        if dim in DIM_ALIASES:
+            rename_map[dim] = DIM_ALIASES[dim]
+    
+    if rename_map:
+        logger.debug(f"[NormDims] {name}: Renaming dims {rename_map}")
+        da = da.rename(rename_map)
+    
+    # Step 2: Determine target dimension order based on what dimensions exist
+    current_dims = set(da.dims)
+    has_pressure_level = "pressure_level" in current_dims
+    has_lat = "lat" in current_dims
+    has_lon = "lon" in current_dims
+    
+    if has_pressure_level and has_lat and has_lon:
+        # 3D pressure level variable
+        target_order = CANONICAL_ORDER_3D
+    elif has_lat and has_lon:
+        # 2D surface variable
+        target_order = CANONICAL_ORDER_2D
+    else:
+        # Unknown structure - don't transpose, just return with renamed dims
+        logger.debug(f"[NormDims] {name}: Unknown dim structure {da.dims}, skipping transpose")
+        return da
+    
+    # Step 3: Check if transpose is needed
+    # Build the target dims list including only dims that exist in the data
+    target_dims = tuple(d for d in target_order if d in current_dims)
+    
+    # Add any extra dimensions not in our canonical order (preserve them at the start)
+    extra_dims = tuple(d for d in da.dims if d not in target_dims)
+    final_order = extra_dims + target_dims
+    
+    if da.dims != final_order:
+        logger.debug(f"[NormDims] {name}: Transposing from {da.dims} to {final_order}")
+        try:
+            da = da.transpose(*final_order)
+        except Exception as e:
+            logger.warning(f"[NormDims] {name}: Transpose failed: {e}, keeping original order")
+    
+    if da.dims != original_dims:
+        logger.debug(f"[NormDims] {name}: Normalized {original_dims} -> {da.dims}")
+    
+    return da
+
+
+def normalize_dims_for_broadcast(*arrays: xr.DataArray, names: List[str] = None) -> Tuple[xr.DataArray, ...]:
+    """Normalize multiple DataArrays to have consistent dimensions for broadcasting.
+    
+    This is safer than calling normalize_dims individually because it ensures
+    all arrays end up with compatible dimension structures.
+    
+    Args:
+        *arrays: DataArrays to normalize
+        names: Optional list of names for logging
+        
+    Returns:
+        Tuple of normalized DataArrays in the same order as input
+    """
+    if not names:
+        names = [f"arr{i}" for i in range(len(arrays))]
+    
+    logger = get_logger(__name__)
+    
+    # First, normalize each array individually
+    normalized = []
+    for arr, name in zip(arrays, names):
+        if arr is not None:
+            normalized.append(normalize_dims(arr, name))
+        else:
+            normalized.append(None)
+    
+    # Check that all non-None arrays have the same dims
+    non_none = [(n, arr) for n, arr in zip(names, normalized) if arr is not None]
+    if len(non_none) > 1:
+        ref_name, ref_arr = non_none[0]
+        ref_dims = ref_arr.dims
+        
+        for name, arr in non_none[1:]:
+            if arr.dims != ref_dims:
+                # Try to match dims by transposing
+                try:
+                    # Check if dimensions are the same but in different order
+                    if set(arr.dims) == set(ref_dims):
+                        logger.debug(f"[NormDims] {name}: Aligning to {ref_name}'s order {ref_dims}")
+                        idx = normalized.index(arr)
+                        normalized[idx] = arr.transpose(*ref_dims)
+                    else:
+                        logger.warning(
+                            f"[NormDims] Dimension mismatch between {ref_name} {ref_dims} and {name} {arr.dims}"
+                        )
+                except Exception as e:
+                    logger.warning(f"[NormDims] Could not align {name} to {ref_name}: {e}")
+    
+    return tuple(normalized)
 from gaia.validator.stats.weather_stats_manager import WeatherStatsManager
 
 logger = get_logger(__name__)
@@ -145,8 +295,33 @@ async def _cleanup_offline_miner_from_run(
 
 
 # Cache for run completion checks to avoid spamming logs
+# MEMORY OPTIMIZATION: Limit cache size and expire old entries
 _run_completion_cache = {}
 _run_completion_cache_ttl = 60  # seconds
+_run_completion_cache_max_entries = 100  # Limit to 100 most recent runs
+_run_completion_cache_max_age = 3600  # Max age in seconds (1 hour) before forced cleanup
+
+def _cache_run_completion_result(cache_key: str, now: float, result: bool):
+    """Store result in cache with LRU eviction and time-based cleanup."""
+    global _run_completion_cache
+    _run_completion_cache[cache_key] = (now, result)
+    
+    # Periodic cleanup: remove entries older than max_age regardless of cache size
+    # This prevents stale entries from persisting indefinitely
+    keys_to_remove = []
+    for key, (cached_time, _) in _run_completion_cache.items():
+        if now - cached_time > _run_completion_cache_max_age:
+            keys_to_remove.append(key)
+    for key in keys_to_remove:
+        _run_completion_cache.pop(key, None)
+    
+    # Evict oldest entries if cache is still too large
+    if len(_run_completion_cache) > _run_completion_cache_max_entries:
+        # Remove oldest 20% of entries
+        entries_to_remove = len(_run_completion_cache) - int(_run_completion_cache_max_entries * 0.8)
+        sorted_entries = sorted(_run_completion_cache.items(), key=lambda x: x[1][0])
+        for key, _ in sorted_entries[:entries_to_remove]:
+            _run_completion_cache.pop(key, None)
 
 async def _check_run_completion(task_instance: "WeatherTask", run_id: int) -> bool:
     """
@@ -175,75 +350,91 @@ async def _check_run_completion(task_instance: "WeatherTask", run_id: int) -> bo
             return cached_result
     
     try:
-        # Check total miners in run
-        total_miners_query = """
-        SELECT COUNT(*) as total_count FROM weather_miner_responses 
-        WHERE run_id = :run_id
-        """
-        total_result = await task_instance.db_manager.fetch_one(
-            total_miners_query, {"run_id": run_id}
+        # OPTIMIZED: Single query using CTEs to get all stats in one round-trip
+        # This replaces 7-8 separate queries with 1 comprehensive query
+        consolidated_query = """
+        WITH response_stats AS (
+            SELECT
+                COUNT(*) as total_miners,
+                COUNT(*) FILTER (WHERE verification_passed = TRUE) as verified_miners,
+                COUNT(*) FILTER (WHERE status IN ('miner_offline', 'verification_failed', 'error', 'failed')) as failed_miners,
+                COUNT(*) FILTER (WHERE verification_passed = TRUE AND status IN ('inference_running', 'inference_pending')) as running_miners
+            FROM weather_miner_responses
+            WHERE run_id = :run_id
+        ),
+        scored_stats AS (
+            SELECT COUNT(DISTINCT miner_hotkey) as scored_miners
+            FROM weather_miner_scores
+            WHERE run_id = :run_id AND score_type = 'era5_rmse'
+        ),
+        fully_processed AS (
+            SELECT COUNT(DISTINCT mr.miner_hotkey) as processed_count
+            FROM weather_miner_responses mr
+            WHERE mr.run_id = :run_id AND mr.verification_passed = TRUE
+            AND (
+                mr.status IN ('miner_offline', 'verification_failed', 'error', 'failed')
+                OR EXISTS (
+                    SELECT 1 FROM weather_miner_scores wms 
+                    WHERE wms.run_id = mr.run_id AND wms.miner_hotkey = mr.miner_hotkey
+                    AND wms.score_type = 'era5_rmse'
+                )
+                OR (mr.status = 'forecast_ready' AND EXISTS (
+                    SELECT 1 FROM validator_jobs vj
+                    WHERE vj.job_type = 'weather.era5' 
+                    AND vj.run_id = mr.run_id 
+                    AND vj.miner_uid = mr.miner_uid
+                    AND vj.status = 'failed'
+                ))
+            )
+        ),
+        awaiting_era5 AS (
+            SELECT COUNT(DISTINCT mr.miner_hotkey) as awaiting_count
+            FROM weather_miner_responses mr
+            WHERE mr.run_id = :run_id AND mr.verification_passed = TRUE
+            AND mr.status = 'forecast_ready'
+            AND NOT EXISTS (
+                SELECT 1 FROM weather_miner_scores wms 
+                WHERE wms.run_id = mr.run_id AND wms.miner_hotkey = mr.miner_hotkey
+                AND wms.score_type = 'era5_rmse'
+            )
         )
-        total_miners = total_result["total_count"] if total_result else 0
-
-        # Check verified miners (those eligible for ERA5 scoring)
-        verified_miners_query = """
-        SELECT COUNT(*) as verified_count FROM weather_miner_responses 
-        WHERE run_id = :run_id AND verification_passed = TRUE
+        SELECT 
+            rs.total_miners,
+            rs.verified_miners,
+            rs.failed_miners,
+            rs.running_miners,
+            ss.scored_miners,
+            fp.processed_count as fully_processed_verified,
+            ae.awaiting_count as awaiting_era5_miners
+        FROM response_stats rs
+        CROSS JOIN scored_stats ss
+        CROSS JOIN fully_processed fp
+        CROSS JOIN awaiting_era5 ae
         """
-        verified_result = await task_instance.db_manager.fetch_one(
-            verified_miners_query, {"run_id": run_id}
-        )
-        verified_miners = verified_result["verified_count"] if verified_result else 0
-
-        # Check miners with COMPLETE scoring (both day1 AND era5)
-        # Only count miners as "scored" if they have era5 scores, not just day1
-        scored_miners_query = """
-        SELECT COUNT(DISTINCT miner_hotkey) as scored_count 
-        FROM weather_miner_scores 
-        WHERE run_id = :run_id AND score_type = 'era5_rmse'
-        """
-        scored_result = await task_instance.db_manager.fetch_one(
-            scored_miners_query, {"run_id": run_id}
-        )
-        scored_miners = scored_result["scored_count"] if scored_result else 0
-
-        # Check miners that failed/offline (including ones that couldn't provide tokens)
-        failed_miners_query = """
-        SELECT COUNT(*) as failed_count FROM weather_miner_responses 
-        WHERE run_id = :run_id AND status IN ('miner_offline', 'verification_failed', 'error', 'failed')
-        """
-        failed_result = await task_instance.db_manager.fetch_one(
-            failed_miners_query, {"run_id": run_id}
-        )
-        failed_miners = failed_result["failed_count"] if failed_result else 0
-
-        logger.info(
-            f"[RunCompletion] Run {run_id}: Total: {total_miners}, Verified: {verified_miners}, Scored: {scored_miners}, Failed: {failed_miners}"
+        
+        stats = await task_instance.db_manager.fetch_one(
+            consolidated_query, {"run_id": run_id}
         )
         
-        # CRITICAL: Debug what's causing premature run completion
-        if total_miners > 0:
-            # Get detailed status breakdown
-            status_breakdown = await task_instance.db_manager.fetch_all(
-                """
-                SELECT miner_uid, miner_hotkey, status, verification_passed, job_id
-                FROM weather_miner_responses 
-                WHERE run_id = :run_id
-                ORDER BY miner_uid
-                """,
-                {"run_id": run_id}
-            )
-            
-            logger.info(f"[RunCompletion] Run {run_id}: Detailed status breakdown:")
-            for resp in status_breakdown:
-                logger.info(
-                    f"  UID {resp['miner_uid']}: status={resp['status']}, "
-                    f"verified={resp.get('verification_passed', 'NULL')}, "
-                    f"job_id={resp.get('job_id', 'NULL')}, "
-                    f"hotkey={resp['miner_hotkey'][:8]}...{resp['miner_hotkey'][-8:]}"
-                )
+        if not stats:
+            _cache_run_completion_result(cache_key, now, False)
+            return False
+        
+        total_miners = stats.get("total_miners", 0) or 0
+        verified_miners = stats.get("verified_miners", 0) or 0
+        failed_miners = stats.get("failed_miners", 0) or 0
+        running_miners = stats.get("running_miners", 0) or 0
+        scored_miners = stats.get("scored_miners", 0) or 0
+        fully_processed_verified = stats.get("fully_processed_verified", 0) or 0
+        awaiting_era5_miners = stats.get("awaiting_era5_miners", 0) or 0
 
-        # NEW: If at least one miner has been FULLY scored (ERA5), consider the run complete
+        logger.info(
+            f"[RunCompletion] Run {run_id}: Total: {total_miners}, Verified: {verified_miners}, "
+            f"Scored: {scored_miners}, Failed: {failed_miners}, Running: {running_miners}, "
+            f"FullyProcessed: {fully_processed_verified}, AwaitingERA5: {awaiting_era5_miners}"
+        )
+
+        # If at least one miner has been FULLY scored (ERA5), consider the run complete
         # This prevents retrying runs that have already produced complete scores
         if scored_miners > 0:
             pending_miners = total_miners - scored_miners - failed_miners
@@ -255,79 +446,11 @@ async def _check_run_completion(task_instance: "WeatherTask", run_id: int) -> bo
                 logger.info(
                     f"[RunCompletion] Run {run_id}: Has {scored_miners} successfully scored miner(s) - marking as complete"
                 )
-            # Don't update status here - let the worker handle the appropriate status based on scoring type
-            _run_completion_cache[cache_key] = (now, True)
+            _cache_run_completion_result(cache_key, now, True)
             return True
 
-        # IMPORTANT: For ERA5 scoring, only mark complete when all verified miners are FULLY processed
-        # A miner is fully processed when it has BOTH completed inference AND scoring (or definitively failed)
+        # For ERA5 scoring, only mark complete when all verified miners are FULLY processed
         if verified_miners > 0:
-            # Count verified miners that are FULLY processed (have completed the entire pipeline)
-            # This includes: scored successfully, or failed/offline after inference completion
-            fully_processed_verified_query = """
-            SELECT COUNT(DISTINCT mr.miner_hotkey) as processed_count
-            FROM weather_miner_responses mr
-            WHERE mr.run_id = :run_id AND mr.verification_passed = TRUE
-            AND (
-                -- Definitely failed states (never completed inference)
-                mr.status IN ('miner_offline', 'verification_failed', 'error', 'failed')
-                -- OR completed inference and got scored (success path)
-                OR EXISTS (
-                    SELECT 1 FROM weather_miner_scores wms 
-                    WHERE wms.run_id = mr.run_id AND wms.miner_hotkey = mr.miner_hotkey
-                    AND wms.score_type = 'era5_rmse'  -- Only count as complete if ERA5 scored
-                )
-                -- OR completed inference but failed during scoring
-                OR (mr.status = 'forecast_ready' AND EXISTS (
-                    SELECT 1 FROM validator_jobs vj
-                    WHERE vj.job_type = 'weather.era5' 
-                    AND vj.run_id = mr.run_id 
-                    AND vj.miner_uid = mr.miner_uid
-                    AND vj.status = 'failed'
-                ))
-            )
-            """
-            processed_result = await task_instance.db_manager.fetch_one(
-                fully_processed_verified_query, {"run_id": run_id}
-            )
-            fully_processed_verified = (
-                processed_result["processed_count"] if processed_result else 0
-            )
-
-            # Also check for miners still in inference_running state
-            running_miners_query = """
-            SELECT COUNT(*) as running_count FROM weather_miner_responses 
-            WHERE run_id = :run_id AND verification_passed = TRUE
-            AND status IN ('inference_running', 'inference_pending')
-            """
-            running_result = await task_instance.db_manager.fetch_one(
-                running_miners_query, {"run_id": run_id}
-            )
-            running_miners = running_result["running_count"] if running_result else 0
-
-            # Also check for miners that completed inference but haven't been ERA5 scored yet
-            awaiting_era5_query = """
-            SELECT COUNT(DISTINCT mr.miner_hotkey) as awaiting_count
-            FROM weather_miner_responses mr
-            WHERE mr.run_id = :run_id AND mr.verification_passed = TRUE
-            AND mr.status = 'forecast_ready'
-            AND NOT EXISTS (
-                SELECT 1 FROM weather_miner_scores wms 
-                WHERE wms.run_id = mr.run_id AND wms.miner_hotkey = mr.miner_hotkey
-                AND wms.score_type = 'era5_rmse'
-            )
-            """
-            awaiting_era5_result = await task_instance.db_manager.fetch_one(
-                awaiting_era5_query, {"run_id": run_id}
-            )
-            awaiting_era5_miners = awaiting_era5_result["awaiting_count"] if awaiting_era5_result else 0
-
-            logger.info(
-                f"[RunCompletion] Run {run_id}: Verified miners - Total: {verified_miners}, "
-                f"Fully processed: {fully_processed_verified}, Still running: {running_miners}, "
-                f"Awaiting ERA5: {awaiting_era5_miners}"
-            )
-
             # Only mark complete if ALL verified miners are fully processed AND none are still running/awaiting
             if fully_processed_verified >= verified_miners and running_miners == 0 and awaiting_era5_miners == 0:
                 if scored_miners == 0:
@@ -344,13 +467,13 @@ async def _check_run_completion(task_instance: "WeatherTask", run_id: int) -> bo
                     logger.info(
                         f"[RunCompletion] Run {run_id}: All {verified_miners} verified miners fully processed with {scored_miners} successful scores - marking as complete"
                     )
-                _run_completion_cache[cache_key] = (now, True)
+                _cache_run_completion_result(cache_key, now, True)
                 return True
             else:
                 logger.info(
                     f"[RunCompletion] Run {run_id}: Still waiting for miners to complete - not marking as complete yet"
                 )
-                _run_completion_cache[cache_key] = (now, False)
+                _cache_run_completion_result(cache_key, now, False)
                 return False
 
         # If all miners have either scored or failed, the run is complete
@@ -365,16 +488,16 @@ async def _check_run_completion(task_instance: "WeatherTask", run_id: int) -> bo
                     "all_miners_failed",
                     "All miners failed or went offline",
                 )
-                _run_completion_cache[cache_key] = (now, True)
+                _cache_run_completion_result(cache_key, now, True)
                 return True
             else:
                 logger.info(
                     f"[RunCompletion] Run {run_id}: All miners processed ({scored_miners} scored, {failed_miners} failed)"
                 )
-                _run_completion_cache[cache_key] = (now, True)
+                _cache_run_completion_result(cache_key, now, True)
                 return True
 
-        _run_completion_cache[cache_key] = (now, False)
+        _cache_run_completion_result(cache_key, now, False)
         return False
 
     except Exception as e:
@@ -2865,6 +2988,10 @@ async def calculate_era5_miner_score(
                         climatology_var_da_selected = climatology_var_da_raw.squeeze(
                             drop=True
                         )
+                    
+                    # STREAMING CLEANUP: Delete unaligned arrays immediately - no longer needed
+                    del miner_var_da_unaligned, truth_var_da_unaligned, climatology_var_da_raw
+                    gc.collect()  # Force immediate memory release
 
                     def _standardize_spatial_dims_final(
                         data_array: xr.DataArray,
@@ -2889,6 +3016,9 @@ async def calculate_era5_miner_score(
                     truth_var_da_std = _standardize_spatial_dims_final(
                         truth_var_da_selected
                     )
+                    # STREAMING CLEANUP: Delete selected arrays - no longer needed
+                    del miner_var_da_selected, truth_var_da_selected
+                    
                     # Longitude wrap normalization: align miner lon convention to truth
                     try:
                         if "lon" in miner_var_da_std.coords and "lon" in truth_var_da_std.coords:
@@ -2925,8 +3055,19 @@ async def calculate_era5_miner_score(
                         method="linear",
                         kwargs={"fill_value": None},
                     )
+                    # MEMORY OPTIMIZATION: Cast to float32 to halve memory (scoring doesn't need float64 precision)
+                    if miner_var_da_aligned.dtype == np.float64:
+                        miner_var_da_aligned = miner_var_da_aligned.astype(np.float32)
+                    # STREAMING CLEANUP: Delete miner_var_da_std - interpolation done
+                    del miner_var_da_std
+                    
                     # Note: shape guard moved to after dimension-order normalization
                     truth_var_da_final = target_grid_for_interp
+                    # MEMORY OPTIMIZATION: Cast truth to float32 as well
+                    if truth_var_da_final.dtype == np.float64:
+                        truth_var_da_final = truth_var_da_final.astype(np.float32)
+                    # STREAMING CLEANUP: Delete truth_var_da_std - using target_grid_for_interp as truth now
+                    del truth_var_da_std
 
                     clim_var_to_interpolate = climatology_var_da_std
                     # Apply robust pressure level handling to climatology interpolation
@@ -2964,6 +3105,13 @@ async def calculate_era5_miner_score(
                         method="linear",
                         kwargs={"fill_value": None},
                     )
+                    # MEMORY OPTIMIZATION: Cast climatology to float32
+                    if climatology_da_aligned.dtype == np.float64:
+                        climatology_da_aligned = climatology_da_aligned.astype(np.float32)
+                    # STREAMING CLEANUP: Delete climatology intermediates - interpolation done
+                    del clim_var_to_interpolate, climatology_var_da_std, climatology_var_da_selected
+                    gc.collect()  # Force immediate memory release after all interpolations done
+                    
                     # Optional one-cell edge salvage
                     try:
                         if task_instance.config.get("era5_edge_salvage_enabled", False):
@@ -3295,25 +3443,20 @@ async def calculate_era5_miner_score(
                         f"[FinalScore info Metric Input] climatology_da_aligned -> Shape: {climatology_da_aligned.shape}, Dims: {climatology_da_aligned.dims}, Coords: {list(climatology_da_aligned.coords.keys())}"
                     )
                     
-                    # CRITICAL: Ensure consistent dimension ordering for pressure level variables
-                    if var_level and "pressure_level" in miner_var_da_aligned.dims and "pressure_level" in truth_var_da_final.dims:
-                        # Standardize to (lat, lon, pressure_level) order for all arrays
-                        target_dims = ("lat", "lon", "pressure_level")
-                        
-                        # Transpose miner data to match truth data dimension order
-                        if miner_var_da_aligned.dims != target_dims:
-                            logger.debug(f"[FinalScore] Transposing miner data from {miner_var_da_aligned.dims} to {target_dims}")
-                            miner_var_da_aligned = miner_var_da_aligned.transpose(*target_dims)
-                        
-                        # Transpose truth data if needed
-                        if truth_var_da_final.dims != target_dims:
-                            logger.debug(f"[FinalScore] Transposing truth data from {truth_var_da_final.dims} to {target_dims}")
-                            truth_var_da_final = truth_var_da_final.transpose(*target_dims)
-                        
-                        # Transpose climatology data if needed
-                        if "pressure_level" in climatology_da_aligned.dims and climatology_da_aligned.dims != target_dims:
-                            logger.debug(f"[FinalScore] Transposing climatology data from {climatology_da_aligned.dims} to {target_dims}")
-                            climatology_da_aligned = climatology_da_aligned.transpose(*target_dims)
+                    # CRITICAL: Normalize dimension names and ordering for all arrays
+                    # This handles aliases (level vs pressure_level) and ensures consistent ordering
+                    # for broadcasting operations like np.where and xskillscore metrics
+                    try:
+                        miner_var_da_aligned, truth_var_da_final, climatology_da_aligned = normalize_dims_for_broadcast(
+                            miner_var_da_aligned, truth_var_da_final, climatology_da_aligned,
+                            names=["miner", "truth", "climatology"]
+                        )
+                        logger.debug(
+                            f"[FinalScore] After normalization - miner: {miner_var_da_aligned.dims}, "
+                            f"truth: {truth_var_da_final.dims}, climatology: {climatology_da_aligned.dims}"
+                        )
+                    except Exception as norm_err:
+                        logger.warning(f"[FinalScore] Dimension normalization failed for {var_key}: {norm_err}")
 
                     # Post-normalization shape guard (true mismatches only)
                     try:
@@ -3327,9 +3470,18 @@ async def calculate_era5_miner_score(
 
                     # COVERAGE CHECK (after dimension normalization so shapes match)
                     # Note: min_cov was already defined above from config
+                    # MEMORY OPTIMIZATION: Reuse miner_vals_np if available, compute truth values once
                     try:
-                        miner_vals_for_cov = miner_var_da_aligned.values if hasattr(miner_var_da_aligned, 'values') else miner_var_da_aligned
-                        truth_vals_for_cov = truth_var_da_final.values if hasattr(truth_var_da_final, 'values') else truth_var_da_final
+                        # Use already-computed miner values from above (line 3252) to avoid duplicate .values calls
+                        if 'miner_vals_np' in dir() and miner_vals_np is not None:
+                            miner_vals_for_cov = miner_vals_np.values if hasattr(miner_vals_np, 'values') else miner_vals_np
+                        else:
+                            miner_vals_for_cov = miner_var_da_aligned.values if hasattr(miner_var_da_aligned, 'values') else miner_var_da_aligned
+                        
+                        # Compute truth values once and cache for later reuse
+                        if 'truth_vals_cached' not in dir() or truth_vals_cached is None:
+                            truth_vals_cached = truth_var_da_final.values if hasattr(truth_var_da_final, 'values') else truth_var_da_final
+                        truth_vals_for_cov = truth_vals_cached
                         
                         # Compute coverage ratio safely
                         truth_finite_mask = np.isfinite(truth_vals_for_cov)
@@ -3392,20 +3544,31 @@ async def calculate_era5_miner_score(
                     # ANTI-GAMING: Fill miner NaNs with climatology to prevent score manipulation
                     # If a miner has NaN where they'd perform poorly, they should get skill=0 (not better)
                     # By filling with climatology, NaN points contribute MSE = MSE_reference → skill = 0
+                    # MEMORY OPTIMIZATION: Reuse cached values instead of calling .values again
                     try:
-                        miner_nan_mask = ~np.isfinite(miner_var_da_aligned.values)
+                        # Get miner values - reuse cached if available
+                        if 'miner_vals_for_cov' in dir() and miner_vals_for_cov is not None:
+                            miner_vals_array = miner_vals_for_cov
+                        else:
+                            miner_vals_array = miner_var_da_aligned.values if hasattr(miner_var_da_aligned, 'values') else miner_var_da_aligned
+                        
+                        miner_nan_mask = ~np.isfinite(miner_vals_array)
                         nan_count = int(np.sum(miner_nan_mask))
                         if nan_count > 0:
-                            total_points = int(np.prod(miner_var_da_aligned.shape))
+                            total_points = int(np.prod(miner_vals_array.shape))
                             nan_ratio = nan_count / total_points
                             logger.info(
                                 f"[FinalScore] Filling {nan_count} NaN points ({nan_ratio:.2%}) with climatology for {var_key} to prevent score manipulation"
                             )
+                            # Compute climatology values once if needed
+                            if 'climatology_vals_cached' not in dir() or climatology_vals_cached is None:
+                                climatology_vals_cached = climatology_da_aligned.values if hasattr(climatology_da_aligned, 'values') else climatology_da_aligned
+                            
                             # Fill NaNs with climatology values - these points will contribute skill ≈ 0
                             filled_values = np.where(
                                 miner_nan_mask,
-                                climatology_da_aligned.values,
-                                miner_var_da_aligned.values
+                                climatology_vals_cached,
+                                miner_vals_array
                             )
                             miner_var_da_aligned = xr.DataArray(
                                 filled_values,
@@ -3413,6 +3576,9 @@ async def calculate_era5_miner_score(
                                 coords=miner_var_da_aligned.coords,
                                 attrs=miner_var_da_aligned.attrs
                             )
+                            # Update cached miner values after fill
+                            miner_vals_for_cov = filled_values
+                            del filled_values  # Clean up intermediate
                     except Exception as _fill_err:
                         logger.debug(f"[FinalScore] NaN fill skipped: {_fill_err}")
                     
@@ -4080,28 +4246,54 @@ async def calculate_era5_miner_score(
                         f"[FinalScore] Miner {miner_hotkey} V:{var_key} L:{int(lead_hours)}h RMSE:{current_metrics.get('rmse', np.nan):.2f} ACC:{current_metrics.get('acc', np.nan):.3f} SKILL:{skill_score_log_str}"
                     )
                     
-                    # MEMORY CLEANUP: Delete intermediate arrays after scoring this variable
+                    # MEMORY CLEANUP: Explicit deletion of intermediate arrays after scoring this variable
                     # These can be 100s of MB each and accumulate across variables
+                    # NOTE: Using explicit try/del instead of eval/dir which doesn't work in local scope
                     try:
-                        for _temp_var in [
-                            'miner_var_da_unaligned', 'truth_var_da_unaligned', 'miner_var_da_selected',
-                            'truth_var_da_selected', 'miner_var_da_std', 'truth_var_da_std',
-                            'miner_var_da_aligned', 'truth_var_da_final', 'climatology_var_da_raw',
-                            'climatology_var_da_selected', 'climatology_var_da_std', 'climatology_da_aligned',
-                            'climatology_acc_input', 'miner_acc_input', 'truth_acc_input',
-                            'forecast_bc_da', 'gfs_var_da_unaligned', 'gfs_var_da_selected',
-                            'gfs_var_da_std', 'gfs_var_da_aligned', 'miner_vals_np',
-                            'climatology_skill_input', 'clim_var_to_interpolate',
-                        ]:
-                            if _temp_var in dir():
-                                try:
-                                    _obj = eval(_temp_var)
-                                    if hasattr(_obj, 'close'):
-                                        _obj.close()
-                                except Exception:
-                                    pass
-                        # Force immediate cleanup
-                        gc.collect()
+                        # Clear cached numpy arrays that may hold large memory
+                        if 'miner_vals_for_cov' in locals():
+                            del miner_vals_for_cov
+                        if 'truth_vals_cached' in locals():
+                            del truth_vals_cached  
+                        if 'climatology_vals_cached' in locals():
+                            del climatology_vals_cached
+                        if 'miner_vals_array' in locals():
+                            del miner_vals_array
+                        if 'miner_vals_np' in locals():
+                            del miner_vals_np
+                        if 'miner_nan_mask' in locals():
+                            del miner_nan_mask
+                        if 'truth_finite_mask' in locals():
+                            del truth_finite_mask
+                        # Clear xarray objects 
+                        if 'miner_var_da_aligned' in locals() and miner_var_da_aligned is not None:
+                            try:
+                                if hasattr(miner_var_da_aligned, 'close'):
+                                    miner_var_da_aligned.close()
+                            except:
+                                pass
+                            del miner_var_da_aligned
+                        if 'truth_var_da_final' in locals() and truth_var_da_final is not None:
+                            try:
+                                if hasattr(truth_var_da_final, 'close'):
+                                    truth_var_da_final.close()
+                            except:
+                                pass
+                            del truth_var_da_final
+                        if 'climatology_da_aligned' in locals() and climatology_da_aligned is not None:
+                            try:
+                                if hasattr(climatology_da_aligned, 'close'):
+                                    climatology_da_aligned.close()
+                            except:
+                                pass
+                            del climatology_da_aligned
+                        if 'bias_corrected_forecast_da' in locals():
+                            del bias_corrected_forecast_da
+                        if 'actual_bias_op' in locals():
+                            del actual_bias_op
+                        # Force immediate cleanup - multiple passes for thorough release
+                        for _ in range(2):
+                            gc.collect()
                     except Exception:
                         pass
                     

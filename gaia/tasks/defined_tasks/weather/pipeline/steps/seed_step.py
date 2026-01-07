@@ -184,6 +184,46 @@ async def ensure_gfs_reference_available(db: ValidatorDatabaseManager, task, *, 
 
     Uses the same logic as day1 load_inputs but at run level, and persists locally.
     """
+    from datetime import datetime, timezone, timedelta
+    
+    # First check if run is too old for GFS data to be available (NOMADS retains ~10 days)
+    run_check = await db.fetch_one(
+        sa.select(
+            weather_forecast_runs_table.c.gfs_init_time_utc,
+            weather_forecast_runs_table.c.run_initiation_time,
+        ).where(weather_forecast_runs_table.c.id == run_id)
+    )
+    if not run_check:
+        raise RuntimeError("run not found")
+    
+    gfs_init = run_check["gfs_init_time_utc"]
+    now_utc = datetime.now(timezone.utc)
+    
+    # GFS data retention on NOMADS is approximately 10 days
+    gfs_retention_days = int(task.config.get("gfs_cache_retention_days", 7)) if hasattr(task, "config") else 7
+    gfs_age_days = (now_utc - gfs_init).total_seconds() / 86400
+    
+    if gfs_age_days > gfs_retention_days:
+        logger.warning(
+            f"[Run {run_id}] GFS data too old ({gfs_age_days:.1f} days > {gfs_retention_days} days retention). "
+            f"Marking run as stale - NOMADS data no longer available."
+        )
+        # Mark the run as stale so we don't keep retrying
+        await db.execute(
+            "UPDATE weather_forecast_runs SET status = 'stale_gfs_expired' WHERE id = :rid AND status NOT IN ('completed', 'scored', 'stale_abandoned', 'stale_gfs_expired')",
+            {"rid": run_id}
+        )
+        # Mark the seed step as failed permanently
+        await db.execute(
+            """
+            UPDATE weather_forecast_steps 
+            SET status = 'failed', error_json = '{"reason": "gfs_data_expired"}'::jsonb
+            WHERE run_id = :rid AND step_name = 'seed'
+            """,
+            {"rid": run_id}
+        )
+        return True  # Return True to complete the job (no point retrying)
+    
     # Acquire a cluster-wide advisory lock so only one worker performs the heavy fetch per run
     lock_key = 0x47505310 ^ int(run_id)  # deterministic small int key per run (prefix 'GPS\x10')
     try:
@@ -194,13 +234,6 @@ async def ensure_gfs_reference_available(db: ValidatorDatabaseManager, task, *, 
     except Exception:
         # If lock acquisition fails, skip to avoid duplicate heavy work
         return True
-    run = await db.fetch_one(
-        sa.select(weather_forecast_runs_table.c.gfs_init_time_utc).where(weather_forecast_runs_table.c.id == run_id)
-    )
-    if not run:
-        raise RuntimeError("run not found")
-    # Use the run's stored GFS init time directly. It is already shifted in test mode at run creation.
-    gfs_init = run["gfs_init_time_utc"]
     from gaia.tasks.defined_tasks.weather.utils.gfs_api import (
         fetch_gfs_analysis_data,
         fetch_gfs_data,

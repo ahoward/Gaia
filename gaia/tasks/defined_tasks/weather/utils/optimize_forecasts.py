@@ -5,6 +5,9 @@ import xarray as xr
 import pandas as pd
 from typing import Dict, List, Tuple, Union, Optional
 import time
+from gaia.utils.custom_logger import get_logger
+
+logger = get_logger(__name__)
 
 """
 Module to optimize forecast file size.
@@ -188,7 +191,7 @@ def extract_and_reference_static_fields(
         }
 
         static_ds.to_netcdf(static_file_path, encoding=encoding)
-        print(f"Static fields saved to {static_file_path}")
+        logger.info(f"Static fields saved to {static_file_path}")
 
     dynamic_ds = ds.drop_vars(static_vars)
     dynamic_ds.attrs["static_fields_path"] = os.path.abspath(static_file_path)

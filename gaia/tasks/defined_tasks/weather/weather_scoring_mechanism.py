@@ -3,7 +3,13 @@ import traceback
 import gc
 import os
 import sys
-import json
+# PERFORMANCE: Use optimized JSON library (orjson if available)
+try:
+    from gaia.utils.performance import dumps as json_dumps
+except ImportError:
+    import json
+    json_dumps = json.dumps
+
 import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -32,6 +38,7 @@ from .weather_scoring.metrics import (
     perform_sanity_checks,
     _calculate_latitude_weights,
 )
+from .processing.weather_logic import normalize_dims, normalize_dims_for_broadcast
 
 # Import memory-aware caching to prevent unlimited cache growth during scoring
 from .utils.memory_management import memory_aware_cache
@@ -316,7 +323,7 @@ async def evaluate_miner_forecast_day1(
                 # Log the last manifest verification log for context
                 last_log = get_last_manifest_log(f"{job_id}_day1_score")
                 if last_log:
-                    logger.error(f"[Day1Score] Last manifest verify log: {json.dumps(last_log, default=str)[:2000]}")
+                    logger.error(f"[Day1Score] Last manifest verify log: {json_dumps(last_log)[:2000]}")
                 # Capture last verified open error
                 last_open_err = get_last_verified_open_error(f"{job_id}_day1_score")
                 if last_open_err:
@@ -1252,12 +1259,28 @@ async def _process_single_variable_parallel(
                 target_grid_da_std, method="linear"
             )
         )
+        # MEMORY OPTIMIZATION: Cast to float32 to halve memory usage
+        if miner_var_da_aligned.dtype == np.float64:
+            miner_var_da_aligned = miner_var_da_aligned.astype(np.float32)
 
         ref_var_da_aligned = await asyncio.to_thread(
             lambda: _standardize_spatial_dims(ref_var_da_selected).interp_like(
                 target_grid_da_std, method="linear"
             )
         )
+        # MEMORY OPTIMIZATION: Cast to float32
+        if ref_var_da_aligned.dtype == np.float64:
+            ref_var_da_aligned = ref_var_da_aligned.astype(np.float32)
+
+        # CRITICAL: Normalize dimensions across all arrays for consistent broadcasting
+        # This handles dimension name aliases (level vs pressure_level) and ordering mismatches
+        try:
+            miner_var_da_aligned, truth_var_da_final, ref_var_da_aligned = normalize_dims_for_broadcast(
+                miner_var_da_aligned, truth_var_da_final, ref_var_da_aligned,
+                names=["miner", "truth", "reference"]
+            )
+        except Exception as norm_err:
+            logger.debug(f"[Day1Score] Dimension normalization warning for {var_key}: {norm_err}")
 
         # Coverage and shape safeguards (mitigate NaN/mask doping and domain under-coverage) for preloaded path
         try:
@@ -1542,6 +1565,9 @@ async def _process_single_variable_parallel(
                         truth_var_da_final, method="linear"
                     )
                 )
+                # MEMORY OPTIMIZATION: Cast to float32
+                if clim_var_da_aligned.dtype == np.float64:
+                    clim_var_da_aligned = clim_var_da_aligned.astype(np.float32)
         else:
             # Original climatology computation (fallback when no cache provided)
             clim_dayofyear = pd.Timestamp(valid_time_dt).dayofyear
@@ -1605,6 +1631,9 @@ async def _process_single_variable_parallel(
                     truth_var_da_final, method="linear"
                 )
             )
+            # MEMORY OPTIMIZATION: Cast to float32
+            if clim_var_da_aligned.dtype == np.float64:
+                clim_var_da_aligned = clim_var_da_aligned.astype(np.float32)
 
         sanity_results = await perform_sanity_checks(
             forecast_da=miner_var_da_aligned,
@@ -1648,15 +1677,17 @@ async def _process_single_variable_parallel(
                 calculate_rmse_by_pressure_level
             )
             
-            # Single vectorized calculations that preserve pressure level dimension
-            skill_scores_by_level = await calculate_mse_skill_score_by_pressure_level(
-                forecast_bc_da, truth_var_da_final, ref_var_da_aligned, broadcasted_weights_final
-            )
-            acc_scores_by_level = await calculate_acc_by_pressure_level(
-                miner_var_da_aligned, truth_var_da_final, clim_var_da_aligned, broadcasted_weights_final
-            )
-            rmse_scores_by_level = await calculate_rmse_by_pressure_level(
-                miner_var_da_aligned, truth_var_da_final, broadcasted_weights_final
+            # PERFORMANCE: Parallelize all pressure-level metric calculations
+            skill_scores_by_level, acc_scores_by_level, rmse_scores_by_level = await asyncio.gather(
+                calculate_mse_skill_score_by_pressure_level(
+                    forecast_bc_da, truth_var_da_final, ref_var_da_aligned, broadcasted_weights_final
+                ),
+                calculate_acc_by_pressure_level(
+                    miner_var_da_aligned, truth_var_da_final, clim_var_da_aligned, broadcasted_weights_final
+                ),
+                calculate_rmse_by_pressure_level(
+                    miner_var_da_aligned, truth_var_da_final, broadcasted_weights_final
+                ),
             )
             # Compute MAE per pressure level
             try:
@@ -1739,12 +1770,57 @@ async def _process_single_variable_parallel(
             
         else:
             # Traditional single-level scoring for surface variables or specific pressure levels
-            skill_score = await calculate_mse_skill_score(
+            # PERFORMANCE: Parallelize independent metric calculations with asyncio.gather
+            from .weather_scoring.metrics import calculate_rmse, calculate_bias
+            
+            # Create tasks for all independent calculations
+            skill_score_task = calculate_mse_skill_score(
                 forecast_bc_da,
                 truth_var_da_final,
                 ref_var_da_aligned,
                 broadcasted_weights_final,
             )
+            skill_score_clim_task = calculate_mse_skill_score(
+                forecast_bc_da,
+                truth_var_da_final,
+                clim_var_da_aligned,
+                broadcasted_weights_final,
+            )
+            acc_task = calculate_acc(
+                miner_var_da_aligned,
+                truth_var_da_final,
+                clim_var_da_aligned,
+                broadcasted_weights_final,
+            )
+            rmse_task = calculate_rmse(miner_var_da_aligned, truth_var_da_final, broadcasted_weights_final)
+            bias_task = calculate_bias(miner_var_da_aligned, truth_var_da_final, broadcasted_weights_final)
+            
+            # Execute all metrics in parallel
+            skill_score, skill_score_clim, acc_score, rmse_val, bias_val = await asyncio.gather(
+                skill_score_task,
+                skill_score_clim_task,
+                acc_task,
+                rmse_task,
+                bias_task,
+                return_exceptions=True,
+            )
+            
+            # Process results with error handling
+            if isinstance(skill_score, Exception):
+                logger.warning(f"[Day1Score] skill_score calculation failed: {skill_score}")
+                skill_score = -np.inf
+            if isinstance(skill_score_clim, Exception):
+                logger.debug(f"[Day1Score] skill_score_clim calculation failed: {skill_score_clim}")
+                skill_score_clim = None
+            if isinstance(acc_score, Exception):
+                logger.warning(f"[Day1Score] ACC calculation failed: {acc_score}")
+                acc_score = -np.inf
+            if isinstance(rmse_val, Exception):
+                logger.warning(f"[Day1Score] RMSE calculation failed: {rmse_val}")
+                rmse_val = np.inf
+            if isinstance(bias_val, Exception):
+                logger.warning(f"[Day1Score] Bias calculation failed: {bias_val}")
+                bias_val = np.nan
             
             # Apply clone penalty consistently to skill metric
             try:
@@ -1752,43 +1828,24 @@ async def _process_single_variable_parallel(
             except Exception:
                 _clone_penalty = 0.0
             result["skill_score"] = skill_score - _clone_penalty
-
-            # Also compute climatology-referenced skill to match ERA5 method
-            try:
-                skill_score_clim = await calculate_mse_skill_score(
-                    forecast_bc_da,
-                    truth_var_da_final,
-                    clim_var_da_aligned,
-                    broadcasted_weights_final,
-                )
+            
+            if skill_score_clim is not None:
                 result["skill_score_climatology"] = skill_score_clim
-            except Exception:
-                pass
-
-            # ACC
-            acc_score = await calculate_acc(
-                miner_var_da_aligned,
-                truth_var_da_final,
-                clim_var_da_aligned,
-                broadcasted_weights_final,
-            )
+            
             result["acc_score"] = acc_score
-            # RMSE, MAE and Bias for surface variables
+            result["rmse"] = rmse_val
+            result["bias"] = bias_val
+            
+            # MAE calculation (lightweight, do inline)
             try:
-                from .weather_scoring.metrics import calculate_rmse, calculate_bias
-                rmse_val = await calculate_rmse(miner_var_da_aligned, truth_var_da_final, broadcasted_weights_final)
-                result["rmse"] = rmse_val
-                # MAE calculation
                 abs_err = abs(miner_var_da_aligned - truth_var_da_final)
                 if broadcasted_weights_final is not None:
                     mae_val = float(((abs_err * broadcasted_weights_final).sum() / broadcasted_weights_final.sum()).item())
                 else:
                     mae_val = float(abs_err.mean().item())
                 result["mae"] = mae_val
-                bias_val = await calculate_bias(miner_var_da_aligned, truth_var_da_final, broadcasted_weights_final)
-                result["bias"] = bias_val
-            except Exception as e_rmse_bias:
-                logger.warning(f"[Day1Score] Failed to compute RMSE/Bias for {var_name}: {e_rmse_bias}")
+            except Exception as e_mae:
+                logger.warning(f"[Day1Score] Failed to compute MAE for {var_name}: {e_mae}")
 
         # ACC Lower Bound Check
         current_acc_score = result.get("acc_score", -np.inf)
@@ -1962,10 +2019,32 @@ async def _process_single_variable_parallel_preloaded(
         ref_var_da_unaligned = ref_var_da
 
         # Calculate ranges for logging and unit checks
+        # ROBUSTNESS: Use nanmean/nanmin/nanmax to handle NaN values gracefully
+        # Also check for inf values that can cause overflow in reduce operations
+        miner_vals_raw = miner_var_da_unaligned.values
+        finite_mask = np.isfinite(miner_vals_raw)
+        total_vals = miner_vals_raw.size
+        finite_count = int(np.sum(finite_mask))
+        
+        if finite_count == 0:
+            logger.warning(f"[Day1Score] Miner {miner_hotkey} {var_key}: ALL VALUES ARE NON-FINITE - cannot score")
+            result["error_message"] = "All miner values are non-finite (NaN/inf)"
+            return result
+        
+        # Log if there are any non-finite values (data quality issue)
+        non_finite_count = total_vals - finite_count
+        if non_finite_count > 0:
+            pct_bad = 100.0 * non_finite_count / total_vals
+            logger.warning(
+                f"[Day1Score] Miner {miner_hotkey} {var_key}: {non_finite_count}/{total_vals} ({pct_bad:.1f}%) values are non-finite (NaN/inf)"
+            )
+        
+        # Calculate stats only on finite values to avoid overflow
+        miner_finite_vals = miner_vals_raw[finite_mask]
         miner_min, miner_max, miner_mean = (
-            float(miner_var_da_unaligned.min()),
-            float(miner_var_da_unaligned.max()),
-            float(miner_var_da_unaligned.mean()),
+            float(np.min(miner_finite_vals)),
+            float(np.max(miner_finite_vals)),
+            float(np.mean(miner_finite_vals)),
         )
         truth_min, truth_max, truth_mean = (
             float(truth_var_da_unaligned.min()),
@@ -2229,12 +2308,28 @@ async def _process_single_variable_parallel_preloaded(
                 target_grid_da_std, method="linear"
             )
         )
+        # MEMORY OPTIMIZATION: Cast to float32 to halve memory usage
+        if miner_var_da_aligned.dtype == np.float64:
+            miner_var_da_aligned = miner_var_da_aligned.astype(np.float32)
 
         ref_var_da_aligned = await asyncio.to_thread(
             lambda: _standardize_spatial_dims(ref_var_da_selected).interp_like(
                 target_grid_da_std, method="linear"
             )
         )
+        # MEMORY OPTIMIZATION: Cast to float32
+        if ref_var_da_aligned.dtype == np.float64:
+            ref_var_da_aligned = ref_var_da_aligned.astype(np.float32)
+
+        # CRITICAL: Normalize dimensions across all arrays for consistent broadcasting
+        # This handles dimension name aliases (level vs pressure_level) and ordering mismatches
+        try:
+            miner_var_da_aligned, truth_var_da_final, ref_var_da_aligned = normalize_dims_for_broadcast(
+                miner_var_da_aligned, truth_var_da_final, ref_var_da_aligned,
+                names=["miner", "truth", "reference"]
+            )
+        except Exception as norm_err:
+            logger.debug(f"[Day1Score] Dimension normalization warning for {var_key}: {norm_err}")
 
         # Continue with the remaining processing logic from the original function
         # Calculate latitude weights and perform metrics calculations
@@ -2347,16 +2442,17 @@ async def _process_single_variable_parallel_preloaded(
         # Bias correction and metrics calculation
         forecast_bc_da = await calculate_bias_corrected_forecast(miner_var_da_aligned, truth_var_da_final)
 
-        # Calculate skill score and ACC
-        skill_score = await calculate_mse_skill_score(
-            forecast_bc_da, truth_var_da_final, ref_var_da_aligned, broadcasted_weights_final
+        # PERFORMANCE: Parallelize skill score and ACC calculations
+        skill_score, acc_score = await asyncio.gather(
+            calculate_mse_skill_score(
+                forecast_bc_da, truth_var_da_final, ref_var_da_aligned, broadcasted_weights_final
+            ),
+            calculate_acc(
+                miner_var_da_aligned, truth_var_da_final, clim_var_da_aligned, broadcasted_weights_final
+            ),
         )
         skill_score_after_penalty = skill_score - clone_penalty
         result["skill_score"] = skill_score_after_penalty
-
-        acc_score = await calculate_acc(
-            miner_var_da_aligned, truth_var_da_final, clim_var_da_aligned, broadcasted_weights_final
-        )
         result["acc_score"] = acc_score
 
         result["status"] = "success"

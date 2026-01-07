@@ -34,8 +34,14 @@ import shutil
 from substrateinterface.base import Keypair
 from cryptography.exceptions import InvalidSignature
 import numcodecs
+import struct
+import psutil
 
 logger = get_logger(__name__)
+
+def serialize_float(value: float) -> bytes:
+    """Serialize a float to 8 bytes (double precision, little-endian)."""
+    return struct.pack('<d', value)
 
 NUM_SAMPLES = 1000
 HASH_VERSION = "3.0-miner_placeholder"
@@ -75,9 +81,17 @@ def get_current_memory_usage_mb():
 
 
 # Process-local cache to avoid repeated full rehash for the same store+hash
+# MEMORY OPTIMIZATION: Limited to 500 entries to prevent unbounded growth
 _rehash_verified_cache: Set[Tuple[str, str]] = set()
+_rehash_verified_cache_order: list = []  # Track insertion order for LRU
+_REHASH_CACHE_MAX = 500
+
 _last_manifest_logs: Dict[str, Dict[str, Any]] = {}
+_MANIFEST_LOGS_MAX = 200
+
 _trusted_manifest_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_trusted_manifest_cache_order: list = []  # Track insertion order for LRU
+_TRUSTED_CACHE_MAX = 200
 
 
 def is_rehash_verified(zarr_store_url: str, claimed_manifest_content_hash: str) -> bool:
@@ -86,8 +100,15 @@ def is_rehash_verified(zarr_store_url: str, claimed_manifest_content_hash: str) 
 
 
 def mark_rehash_verified(zarr_store_url: str, claimed_manifest_content_hash: str) -> None:
+    global _rehash_verified_cache, _rehash_verified_cache_order
     key = (zarr_store_url.rstrip('/'), claimed_manifest_content_hash)
-    _rehash_verified_cache.add(key)
+    if key not in _rehash_verified_cache:
+        _rehash_verified_cache.add(key)
+        _rehash_verified_cache_order.append(key)
+        # Evict oldest entries if cache is too large
+        while len(_rehash_verified_cache) > _REHASH_CACHE_MAX and _rehash_verified_cache_order:
+            oldest_key = _rehash_verified_cache_order.pop(0)
+            _rehash_verified_cache.discard(oldest_key)
 
 
 def get_last_manifest_log(job_id: str) -> Optional[Dict[str, Any]]:
@@ -1520,9 +1541,8 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
         )
         self.job_id_for_logging = job_id_for_logging
         
-        # CRITICAL DEBUG: Log that mapper was created
-        print(f"VERIFYING_MAPPER_CREATED | job={job_id_for_logging} | files={len(self.trusted_manifest_files)} | algo={self.chunk_hash_algorithm}", flush=True)
-        logger.info(f"VerifyingChunkMapper CREATED for job {job_id_for_logging} with {len(self.trusted_manifest_files)} files to verify")
+        # Log that mapper was created (removed print() for performance)
+        logger.info(f"VerifyingChunkMapper CREATED for job {job_id_for_logging} with {len(self.trusted_manifest_files)} files to verify, algo={self.chunk_hash_algorithm}")
         # Strict metadata verification: require metadata files to be present in manifest and hash-match
         try:
             if strict_metadata is None:
@@ -1541,8 +1561,13 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
                 f"Job {self.job_id_for_logging}: VerifyingChunkMapper initialized with empty manifest file list."
             )
         # Small LRU cache to avoid duplicate remote fetches of hot chunks
+        # MEMORY OPTIMIZATION: Dual limit by entry count AND total bytes
+        # Each chunk can be 100KB-1MB, so 128 entries could use 12-128MB
         self._chunk_cache: "OrderedDict[str, bytes]" = OrderedDict()
-        self._chunk_cache_max_entries: int = 512
+        self._chunk_cache_max_entries: int = 128
+        # Memory-based eviction: limit total cache size to 64MB
+        self._chunk_cache_max_bytes: int = 64 * 1024 * 1024  # 64MB
+        self._chunk_cache_current_bytes: int = 0
         # Optional verbose chunk verification logging (off by default)
         try:
             import os as _os
@@ -1567,12 +1592,9 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
             raise ValueError(msg)
 
     def __getitem__(self, key: str) -> bytes:
-        # ALWAYS log chunk reads for verification tracking
-        logger.info(f"[ChunkRead] Job {self.job_id_for_logging}: Reading chunk '{key}'")
-        try:
-            print(f"VERIFY READ START | job={self.job_id_for_logging} | key={key}", flush=True)
-        except Exception:
-            pass
+        # PERFORMANCE: Reduced to debug level to avoid log spam during heavy scoring
+        logger.debug(f"[ChunkRead] Job {self.job_id_for_logging}: Reading chunk '{key}'")
+        # PERFORMANCE: Removed print() to avoid unnecessary I/O during heavy scoring
         # Normalize key to match manifest entries (strip any leading '/')
         lookup_key = key.lstrip("/")
 
@@ -1589,8 +1611,10 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
                         f"Expected: {expected_hash}, Computed: {computed_hash}"
                     )
                     logger.error(msg)
-                    # Drop bad cache and fall through to fetch
-                    self._chunk_cache.pop(lookup_key, None)
+                    # Drop bad cache and update byte count, then fall through to fetch
+                    evicted = self._chunk_cache.pop(lookup_key, None)
+                    if evicted is not None:
+                        self._chunk_cache_current_bytes -= len(evicted)
                 else:
                     logger.debug(
                         f"Job {self.job_id_for_logging}: Served '{lookup_key}' from cache with verified integrity"
@@ -1631,19 +1655,11 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
         if computed_hash != expected_hash:
             msg = f"CHUNK INTEGRITY FAIL Job {self.job_id_for_logging}: For chunk '{lookup_key}'. Expected: {expected_hash}, Computed: {computed_hash}"
             logger.error(msg)
-            try:
-                print(f"VERIFY FAIL | job={self.job_id_for_logging} | key={lookup_key} | expected={str(expected_hash)[:16]} | computed={computed_hash[:16]}", flush=True)
-            except Exception:
-                pass
             raise IOError(msg)
-        # ALWAYS log verification success for ERA5 scoring visibility
-        logger.info(
+        # PERFORMANCE: Reduced to debug level to avoid log spam during heavy scoring
+        logger.debug(
             f"[ChunkVerified] Job {self.job_id_for_logging}: Chunk '{lookup_key}' VERIFIED OK (expected={expected_hash[:10]}..., computed={computed_hash[:10]}...)"
         )
-        try:
-            print(f"VERIFY OK | job={self.job_id_for_logging} | key={lookup_key} | expected={str(expected_hash)[:16]} | computed={computed_hash[:16]}", flush=True)
-        except Exception:
-            pass
         if self._log_chunk_details and self._log_chunk_details_count < self._log_chunk_details_limit:
             try:
                 logger.info(
@@ -1652,27 +1668,29 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
                 self._log_chunk_details_count += 1
             except Exception:
                 pass
-        # Insert into LRU cache
+        # Insert into LRU cache with memory-based eviction
         try:
+            chunk_size = len(chunk_content_bytes)
             self._chunk_cache[lookup_key] = chunk_content_bytes
-            if len(self._chunk_cache) > self._chunk_cache_max_entries:
-                self._chunk_cache.popitem(last=False)
+            self._chunk_cache_current_bytes += chunk_size
+            
+            # Evict oldest entries if we exceed entry count OR memory limit
+            while (len(self._chunk_cache) > self._chunk_cache_max_entries or 
+                   self._chunk_cache_current_bytes > self._chunk_cache_max_bytes):
+                if not self._chunk_cache:
+                    break
+                evicted_key, evicted_content = self._chunk_cache.popitem(last=False)
+                self._chunk_cache_current_bytes -= len(evicted_content)
         except Exception:
             pass
         return chunk_content_bytes
 
     # Ensure batch fetches are also verified (zarr may call getitems())
     def getitems(self, keys: List[str]) -> Dict[str, bytes]:
-        try:
-            logger.info(
-                f"[ChunkBatchRead] Job {self.job_id_for_logging}: Reading {len(keys)} chunks in batch"
-            )
-        except Exception:
-            pass
-        try:
-            print(f"VERIFY BATCH START | job={self.job_id_for_logging} | n={len(keys)}", flush=True)
-        except Exception:
-            pass
+        # PERFORMANCE: Use logger.debug instead of print() for batch verification
+        logger.debug(
+            f"[ChunkBatchRead] Job {self.job_id_for_logging}: Reading {len(keys)} chunks in batch"
+        )
 
         # Fetch all requested items using base implementation
         items: Dict[str, bytes] = super().getitems(keys)
@@ -1680,11 +1698,6 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
         # Verify each fetched chunk
         for key, content in list(items.items()):
             lookup_key = key.lstrip("/")
-            # Print per-chunk verification start for visibility
-            try:
-                print(f"VERIFY READ START | job={self.job_id_for_logging} | key={lookup_key}", flush=True)
-            except Exception:
-                pass
             
             expected_hash = self.trusted_manifest_files.get(lookup_key)
             if expected_hash is None:
@@ -1722,29 +1735,29 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
                     f"Expected: {expected_hash}, Computed: {computed_hash}"
                 )
                 logger.error(msg)
-                try:
-                    print(f"VERIFY FAIL | job={self.job_id_for_logging} | key={lookup_key} | expected={str(expected_hash)[:16]} | computed={computed_hash[:16]} (batch)", flush=True)
-                except Exception:
-                    pass
                 raise IOError(msg)
 
-            # ALWAYS log verification success for visibility during ERA5 scoring
-            try:
-                logger.info(
-                    f"[ChunkVerified] Job {self.job_id_for_logging}: Chunk '{lookup_key}' VERIFIED OK (expected={str(expected_hash)[:10]}..., computed={computed_hash[:10]}...) (batch)"
-                )
-                print(f"VERIFY OK | job={self.job_id_for_logging} | key={lookup_key} | expected={str(expected_hash)[:16]} | computed={computed_hash[:16]} (batch)", flush=True)
-                # maintain legacy sample counter if enabled
-                if self._log_chunk_details and self._log_chunk_details_count < self._log_chunk_details_limit:
-                    self._log_chunk_details_count += 1
-            except Exception:
-                pass
+            # Log verification success at debug level to avoid spam during heavy scoring
+            logger.debug(
+                f"[ChunkVerified] Job {self.job_id_for_logging}: Chunk '{lookup_key}' VERIFIED OK (batch)"
+            )
+            # maintain legacy sample counter if enabled
+            if self._log_chunk_details and self._log_chunk_details_count < self._log_chunk_details_limit:
+                self._log_chunk_details_count += 1
 
-            # Populate cache
+            # Populate cache with memory-based eviction
             try:
+                chunk_size = len(content)
                 self._chunk_cache[lookup_key] = content
-                if len(self._chunk_cache) > self._chunk_cache_max_entries:
-                    self._chunk_cache.popitem(last=False)
+                self._chunk_cache_current_bytes += chunk_size
+                
+                # Evict oldest entries if we exceed entry count OR memory limit
+                while (len(self._chunk_cache) > self._chunk_cache_max_entries or 
+                       self._chunk_cache_current_bytes > self._chunk_cache_max_bytes):
+                    if not self._chunk_cache:
+                        break
+                    evicted_key, evicted_content = self._chunk_cache.popitem(last=False)
+                    self._chunk_cache_current_bytes -= len(evicted_content)
             except Exception:
                 pass
 
@@ -2144,9 +2157,15 @@ async def get_trusted_manifest(
     except Exception as e_save:
         logger.error(f"Failed to save manifest log: {e_save}")
 
-    # Cache the verification log in-process for diagnostics
+    # Cache the verification log in-process for diagnostics (with LRU eviction)
     try:
         _last_manifest_logs[job_id] = verification_log
+        # Evict oldest entries if cache is too large
+        if len(_last_manifest_logs) > _MANIFEST_LOGS_MAX:
+            # Remove oldest 50% of entries
+            keys_to_remove = list(_last_manifest_logs.keys())[:-_MANIFEST_LOGS_MAX // 2]
+            for key in keys_to_remove:
+                _last_manifest_logs.pop(key, None)
     except Exception:
         pass
 

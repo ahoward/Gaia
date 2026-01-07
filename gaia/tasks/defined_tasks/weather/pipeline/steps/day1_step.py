@@ -123,12 +123,36 @@ async def run_item(
     Main day1 scoring orchestrator - now creates individual variable-level jobs
     instead of scoring all variables at once.
     """
+    from datetime import datetime, timezone
+    
     run = await db.fetch_one(
         "SELECT id, gfs_init_time_utc FROM weather_forecast_runs WHERE id = :rid",
         {"rid": run_id},
     )
     if not run:
         return False
+    
+    # Check if GFS data is still available (NOMADS retains ~7-10 days)
+    gfs_init = run["gfs_init_time_utc"]
+    now_utc = datetime.now(timezone.utc)
+    gfs_age_days = (now_utc - gfs_init).total_seconds() / 86400
+    gfs_retention_days = 7  # Conservative estimate for NOMADS retention
+    
+    if gfs_age_days > gfs_retention_days:
+        logger.warning(
+            f"[Day1Step] Run {run_id}: GFS data too old ({gfs_age_days:.1f} days > {gfs_retention_days} days). "
+            f"Skipping Day1 scoring - NOMADS data no longer available."
+        )
+        # Mark response as failed due to expired data
+        await db.execute(
+            """
+            UPDATE weather_miner_responses 
+            SET status = 'failed', error_message = 'GFS data expired - run too old for Day1 scoring'
+            WHERE id = :rid
+            """,
+            {"rid": response_id}
+        )
+        return True  # Complete the job to stop retries
     # Reuse a single WeatherTask per worker via validator-carried singleton
     task = None
     if validator is not None:

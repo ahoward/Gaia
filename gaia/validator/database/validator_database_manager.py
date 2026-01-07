@@ -1878,6 +1878,31 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
         Returns number of jobs inserted.
         """
         try:
+            # CLEANUP: Bulk-fail any ERA5 steps for miners with permanent verification failures
+            # This prevents job creation loops for miners that will never succeed
+            try:
+                # Use explicit casting for jsonb_build_object to avoid asyncpg type inference issues
+                cleanup_result = await self.execute(
+                    """
+                    UPDATE weather_forecast_steps s
+                    SET status = 'failed',
+                        error_json = jsonb_build_object('reason'::text, 'miner_verification_failed'::text, 'response_status'::text, r.status::text)
+                    FROM weather_miner_responses r
+                    WHERE s.run_id = r.run_id 
+                      AND s.miner_uid = r.miner_uid
+                      AND s.step_name = 'era5'
+                      AND s.status NOT IN ('completed', 'failed')
+                      AND (
+                          r.status IN ('verification_failed', 'error', 'failed', 'miner_offline', 'miner_not_found', 'timeout', 'invalid_response')
+                          OR (r.verification_passed IS NOT TRUE AND r.status NOT IN ('inference_pending', 'inference_running', 'inference_complete', 'forecast_ready'))
+                      )
+                    """
+                )
+                if hasattr(cleanup_result, 'rowcount') and cleanup_result.rowcount and cleanup_result.rowcount > 0:
+                    logger.info(f"[EnqueueSteps] Bulk-failed {cleanup_result.rowcount} ERA5 steps for miners with permanent verification failures")
+            except Exception as cleanup_err:
+                logger.debug(f"[EnqueueSteps] Cleanup step failed (non-fatal): {cleanup_err}")
+            
             # Simplified query - duplicate prevention is handled by create_era5_scoring_job
             steps = await self.fetch_all(
                 """
@@ -1957,10 +1982,42 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     if s.get("substep") != "score" or s.get("lead_hours") is None:
                         continue
                     
-                    # Require verified response or acceptable status
-                    response_status = s.get("response_status")
+                    # CRITICAL: Skip miners with permanent failure statuses - no point creating jobs
+                    response_status = s.get("response_status") or ""
                     verification_passed = s.get("verification_passed") is True
-                    if not (verification_passed or response_status in ("forecast_ready", "day1_scored", "era5_scored")):
+                    
+                    # Permanent failure states that should NEVER have ERA5 jobs created
+                    permanent_failure_statuses = {
+                        "verification_failed", "error", "failed", "miner_offline",
+                        "miner_not_found", "timeout", "invalid_response"
+                    }
+                    
+                    if response_status in permanent_failure_statuses:
+                        # Mark step as failed to prevent future job creation attempts
+                        try:
+                            # Build JSON in Python to avoid asyncpg type inference issues
+                            error_obj = {"reason": "miner_verification_failed", "response_status": response_status}
+                            await self.execute(
+                                """
+                                UPDATE weather_forecast_steps 
+                                SET status = 'failed', 
+                                    error_json = :error_json::jsonb
+                                WHERE id = :sid AND status NOT IN ('completed', 'failed')
+                                """,
+                                {"sid": s["step_id"], "error_json": json.dumps(error_obj)},
+                            )
+                        except Exception:
+                            pass
+                        continue
+                    
+                    # Require verified response for ERA5 scoring
+                    if not verification_passed:
+                        # Not verified yet - skip but don't fail (might still be in progress)
+                        continue
+                    
+                    # Also require acceptable response status
+                    acceptable_statuses = {"forecast_ready", "day1_scored", "era5_scored", "verified_manifest_store_opened"}
+                    if response_status and response_status not in acceptable_statuses:
                         continue
                     
                     # Skip waiting_for_truth steps (they'll become ready later)
@@ -2560,4 +2617,87 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
             return total_deleted
         except Exception as e:
             logger.error(f"cleanup_old_weather_steps error: {e}")
+            return 0
+
+    @track_operation("write")
+    async def cleanup_stale_weather_runs(self, gfs_retention_days: int = 10, era5_max_age_days: int = 20) -> int:
+        """Mark weather runs as stale ONLY if they still need GFS data and it has expired.
+        
+        Runs that have already completed day1 scoring (status='awaiting_results') do NOT need
+        GFS anymore - they only need ERA5 for final scoring. These should NOT be marked stale.
+        
+        Only mark runs stale if they're in early phases (seeding, querying, pending) AND 
+        GFS data is no longer available.
+        
+        Args:
+            gfs_retention_days: Days after which GFS/NOMADS data is no longer available
+            era5_max_age_days: Maximum age for ERA5 scoring window (not used here)
+            
+        Returns:
+            Number of runs marked as stale
+        """
+        try:
+            now_utc = datetime.now(timezone.utc)
+            gfs_cutoff = now_utc - timedelta(days=gfs_retention_days)
+            
+            # Only mark runs as stale if they STILL NEED GFS (haven't completed day1 phase)
+            # Runs in 'awaiting_results' have completed day1 and only need ERA5 - don't mark stale
+            # Also preserve runs that are completed, scored, or already marked stale/failed
+            result = await self.execute(
+                """
+                UPDATE weather_forecast_runs
+                SET status = 'stale_gfs_expired'
+                WHERE gfs_init_time_utc < :gfs_cutoff
+                  AND status NOT IN (
+                      'completed', 'scored', 'stale_abandoned', 'stale_gfs_expired', 'failed',
+                      'awaiting_results', 'era5_scoring', 'final_scoring'
+                  )
+                """,
+                {"gfs_cutoff": gfs_cutoff},
+            )
+            stale_count = getattr(result, "rowcount", 0)
+            
+            if stale_count > 0:
+                logger.info(f"Marked {stale_count} weather runs as stale_gfs_expired (GFS data > {gfs_retention_days} days old, still needed GFS)")
+                
+                # Only fail GFS-dependent jobs (seed, day1) for stale runs, NOT era5 scoring jobs
+                job_result = await self.execute(
+                    """
+                    UPDATE validator_jobs
+                    SET status = 'failed', 
+                        result = '{"error": "Run marked stale - GFS data expired"}'::jsonb,
+                        completed_at = NOW()
+                    WHERE run_id IN (
+                        SELECT id FROM weather_forecast_runs 
+                        WHERE status = 'stale_gfs_expired'
+                    )
+                    AND status IN ('pending', 'retry_scheduled')
+                    AND job_type IN ('weather.seed', 'weather.day1', 'weather.poll', 'weather.orchestrate')
+                    """,
+                )
+                failed_jobs = getattr(job_result, "rowcount", 0)
+                if failed_jobs > 0:
+                    logger.info(f"Failed {failed_jobs} pending GFS-dependent jobs for stale runs")
+                
+                # Only fail GFS-dependent steps (seed, day1), NOT era5 steps
+                step_result = await self.execute(
+                    """
+                    UPDATE weather_forecast_steps
+                    SET status = 'failed',
+                        error_json = '{"reason": "run_stale_gfs_expired"}'::jsonb
+                    WHERE run_id IN (
+                        SELECT id FROM weather_forecast_runs 
+                        WHERE status = 'stale_gfs_expired'
+                    )
+                    AND status IN ('pending', 'retry_scheduled', 'waiting_for_truth', 'queued')
+                    AND step_name IN ('seed', 'day1', 'poll')
+                    """,
+                )
+                failed_steps = getattr(step_result, "rowcount", 0)
+                if failed_steps > 0:
+                    logger.info(f"Failed {failed_steps} pending GFS-dependent steps for stale runs")
+            
+            return stale_count
+        except Exception as e:
+            logger.error(f"cleanup_stale_weather_runs error: {e}")
             return 0

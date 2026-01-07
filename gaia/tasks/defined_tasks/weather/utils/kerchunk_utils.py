@@ -2,6 +2,9 @@ import fsspec
 import kerchunk.hdf
 import json
 from typing import Dict, Any
+from gaia.utils.custom_logger import get_logger
+
+logger = get_logger(__name__)
 
 
 def generate_kerchunk_json_from_local_file(
@@ -43,10 +46,10 @@ def generate_kerchunk_json_from_local_file(
             return reference_dict
 
     except FileNotFoundError:
-        print(f"Error: Local NetCDF file not found at {local_netcdf_path}")
+        logger.error(f"Local NetCDF file not found at {local_netcdf_path}")
         raise
     except Exception as e:
-        print(f"Error generating Kerchunk JSON for {local_netcdf_path}: {e}")
+        logger.error(f"Error generating Kerchunk JSON for {local_netcdf_path}: {e}")
         raise
 
 
@@ -66,7 +69,7 @@ def save_kerchunk_json(reference_dict: Dict[str, Any], output_json_path: str) ->
     try:
         with fsspec.open(output_json_path, mode="wb") as f:
             f.write(json.dumps(reference_dict).encode("utf-8"))
-        print(f"Kerchunk JSON saved successfully to {output_json_path}")
+        logger.info(f"Kerchunk JSON saved successfully to {output_json_path}")
     except Exception as e:
-        print(f"Error saving Kerchunk JSON to {output_json_path}: {e}")
+        logger.error(f"Error saving Kerchunk JSON to {output_json_path}: {e}")
         raise
