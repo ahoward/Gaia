@@ -1561,12 +1561,12 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
                 f"Job {self.job_id_for_logging}: VerifyingChunkMapper initialized with empty manifest file list."
             )
         # Small LRU cache to avoid duplicate remote fetches of hot chunks
-        # MEMORY OPTIMIZATION: Dual limit by entry count AND total bytes
-        # Each chunk can be 100KB-1MB, so 128 entries could use 12-128MB
+        # MEMORY OPTIMIZATION: Reduced cache for streaming - we clear between lead times anyway
+        # Each chunk can be 100KB-1MB, so 32 entries ~ 3-32MB max
         self._chunk_cache: "OrderedDict[str, bytes]" = OrderedDict()
-        self._chunk_cache_max_entries: int = 128
-        # Memory-based eviction: limit total cache size to 64MB
-        self._chunk_cache_max_bytes: int = 64 * 1024 * 1024  # 64MB
+        self._chunk_cache_max_entries: int = 32
+        # Memory-based eviction: limit total cache size to 16MB
+        self._chunk_cache_max_bytes: int = 16 * 1024 * 1024  # 16MB
         self._chunk_cache_current_bytes: int = 0
         # Optional verbose chunk verification logging (off by default)
         try:
@@ -1579,6 +1579,14 @@ class VerifyingChunkMapper(fsspec.mapping.FSMap):
             self._log_chunk_details = False
             self._log_chunk_details_limit = 0
             self._log_chunk_details_count = 0
+
+    def clear_cache(self) -> int:
+        """Clear the chunk cache and return bytes freed."""
+        freed = self._chunk_cache_current_bytes
+        self._chunk_cache.clear()
+        self._chunk_cache_current_bytes = 0
+        logger.debug(f"[ChunkCache] Job {self.job_id_for_logging}: Cleared cache, freed {freed / 1024 / 1024:.1f}MB")
+        return freed
 
     def _hash_chunk(self, key: str, content_bytes: bytes) -> str:
         path_plus_content = key.encode("utf-8") + b"\0" + content_bytes

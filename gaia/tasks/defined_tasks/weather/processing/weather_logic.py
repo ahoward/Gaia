@@ -202,6 +202,43 @@ from gaia.validator.stats.weather_stats_manager import WeatherStatsManager
 
 logger = get_logger(__name__)
 
+# Memory pressure threshold for streaming scoring (in MB)
+# If RSS exceeds this during scoring, we bail out early to prevent OOM
+# Default 12GB - ERA5 scoring can peak at 8-10GB per worker with cleanup between variables
+# Set higher to allow jobs to complete; if OOM occurs, reduce workers instead
+STREAMING_MEMORY_LIMIT_MB = float(os.environ.get("WEATHER_SCORING_MEMORY_LIMIT_MB", "12000"))
+
+
+def _get_current_rss_mb() -> float:
+    """Get current process RSS in MB. Returns -1 if unavailable."""
+    try:
+        import psutil
+        return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+    except ImportError:
+        pass
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return float(line.split()[1]) / 1024  # Convert KB to MB
+    except Exception:
+        pass
+    return -1
+
+
+def _check_memory_pressure(context: str = "") -> bool:
+    """
+    Check if current memory usage exceeds the streaming limit.
+    Returns True if we should abort due to memory pressure.
+    """
+    rss_mb = _get_current_rss_mb()
+    if rss_mb > 0 and rss_mb > STREAMING_MEMORY_LIMIT_MB:
+        logger.warning(
+            f"[MemoryPressure] {context}: RSS={rss_mb:.1f}MB exceeds limit={STREAMING_MEMORY_LIMIT_MB:.1f}MB"
+        )
+        return True
+    return False
+
 
 async def _cleanup_miner_records(
     task_instance: "WeatherTask", miner_hotkey: str, run_id: int
@@ -2079,6 +2116,28 @@ async def calculate_era5_miner_score(
                 miner_forecast_ds = result_dataset
                 _manifest_used = None
 
+            # CRITICAL: Check if dataset open failed
+            # DIAGNOSTIC: Log the raw return value for debugging
+            logger.info(
+                f"[FinalScore] open_verified_remote_zarr_variable returned: "
+                f"type(result_dataset)={type(result_dataset).__name__}, "
+                f"is_tuple={isinstance(result_dataset, tuple)}, "
+                f"ds_is_none={miner_forecast_ds is None}"
+            )
+            if miner_forecast_ds is None:
+                logger.error(
+                    f"[FinalScore] Failed to open verified dataset for miner {miner_hotkey}. "
+                    f"Manifest present: {_manifest_used is not None}. Aborting scoring."
+                )
+                await task_instance.db_manager.execute(
+                    """UPDATE weather_miner_responses 
+                           SET status = 'verification_failed', error_message = 'Failed to open verified zarr dataset for final scoring'
+                           WHERE run_id = :run_id AND miner_hotkey = :miner_hotkey""",
+                    {"run_id": run_id, "miner_hotkey": miner_hotkey},
+                )
+                await _check_run_completion(task_instance, run_id)
+                return False
+
             # CRITICAL: Extract _verifying_store BEFORE any dataset modifications
             # (rename/drop_vars create new Dataset objects that lose this attribute)
             verifying_store_from_open = None
@@ -2115,6 +2174,13 @@ async def calculate_era5_miner_score(
                 verified_attr = bool(getattr(miner_forecast_ds, "attrs", {}).get("verified_open"))
             except Exception:
                 verified_attr = False
+            # DIAGNOSTIC: Log dataset state for debugging ERA5 scoring failures
+            logger.info(
+                f"[FinalScore] Dataset state check for run {run_id} miner {miner_uid}: "
+                f"verified_attr={verified_attr}, manifest_present={_manifest_used is not None}, "
+                f"ds_type={type(miner_forecast_ds).__name__}, "
+                f"ds_attrs_keys={list(getattr(miner_forecast_ds, 'attrs', {}).keys()) if miner_forecast_ds else 'N/A'}"
+            )
             if not verified_attr or _manifest_used is None:
                 logger.error(
                     f"[FinalScore] Verified-open assertion failed (verified_attr={verified_attr}, manifest_present={_manifest_used is not None}). Aborting scoring."
@@ -2275,10 +2341,26 @@ async def calculate_era5_miner_score(
             await _check_run_completion(task_instance, run_id)
             return False
 
-        for valid_time_dt in target_datetimes:
-            logger.info(
-                f"[FinalScore] Miner {miner_hotkey}: Processing Valid Time: {valid_time_dt}"
-            )
+        for time_idx_outer, valid_time_dt in enumerate(target_datetimes):
+            # MEMORY PRESSURE CHECK at start of each lead time
+            rss_mb = _get_current_rss_mb()
+            if rss_mb > 0:
+                logger.info(
+                    f"[FinalScore] Miner {miner_hotkey}: Processing Valid Time {valid_time_dt} "
+                    f"[{time_idx_outer+1}/{len(target_datetimes)}] (RSS: {rss_mb:.1f}MB)"
+                )
+                if rss_mb > STREAMING_MEMORY_LIMIT_MB:
+                    logger.error(
+                        f"[FinalScore] Aborting ERA5 scoring for miner {miner_hotkey} due to memory pressure at lead time start. "
+                        f"Completed {time_idx_outer}/{len(target_datetimes)} lead times."
+                    )
+                    gc.collect()
+                    gc.collect()
+                    return False
+            else:
+                logger.info(
+                    f"[FinalScore] Miner {miner_hotkey}: Processing Valid Time: {valid_time_dt}"
+                )
             miner_forecast_lead_slice = None
             era5_truth_lead_slice = None
 
@@ -2352,19 +2434,20 @@ async def calculate_era5_miner_score(
                 
                 # Read time coordinate - this will trigger verification for coordinate chunks
                 # Force computation if it's a dask array to ensure verification
+                # CRITICAL: Always extract .values to get numpy array, not DataArray
                 miner_time_coord_da = miner_forecast_ds[miner_time_name]
                 if hasattr(miner_time_coord_da, 'compute'):
-                    miner_time_coord_values = miner_time_coord_da.compute(scheduler='synchronous')
+                    miner_time_coord_values = miner_time_coord_da.compute(scheduler='synchronous').values
                     logger.info(f"[FinalScore] Computed miner time coordinate - should have triggered verification")
                 else:
-                    miner_time_coord_values = miner_time_coord_da.values
+                    miner_time_coord_values = np.asarray(miner_time_coord_da.values)
                 
                 era5_time_coord_da = era5_truth_ds[era5_time_name]
                 if hasattr(era5_time_coord_da, 'compute'):
-                    era5_time_coord_values = era5_time_coord_da.compute(scheduler='synchronous')
+                    era5_time_coord_values = era5_time_coord_da.compute(scheduler='synchronous').values
                     logger.info(f"[FinalScore] Computed ERA5 time coordinate - should have triggered verification")
                 else:
-                    era5_time_coord_values = era5_time_coord_da.values
+                    era5_time_coord_values = np.asarray(era5_time_coord_da.values)
                 
                 # Find nearest index without reading all data chunks
                 # Check dtype of the array, not the type of first element
@@ -2413,18 +2496,15 @@ async def calculate_era5_miner_score(
                 
                 logger.info(f"[FinalScore] Using time indices: miner={miner_time_idx}, era5={era5_time_idx} for {valid_time_dt}")
                 
-                # Now use .isel() with integer indices - this avoids reading coordinate chunks again
-                miner_forecast_lead_slice = miner_forecast_ds.isel(**{miner_time_name: miner_time_idx})
-                era5_truth_lead_slice = era5_truth_ds.isel(**{era5_time_name: era5_time_idx})
-
-                if miner_forecast_lead_slice is not None:
-                    miner_forecast_lead_slice = miner_forecast_lead_slice.squeeze(
-                        drop=True
-                    )
-                if era5_truth_lead_slice is not None:
-                    era5_truth_lead_slice = era5_truth_lead_slice.squeeze(drop=True)
-
-                miner_time_item = miner_forecast_lead_slice[miner_time_name].item()
+                # STREAMING APPROACH: Don't slice the entire dataset - just store indices
+                # We'll access each variable individually in the loop to minimize memory footprint
+                # This avoids loading all variables into memory at once
+                
+                # For time validation, only access the time coordinate (scalar, not full arrays)
+                # Ensure we get a scalar Python/numpy value, not a DataArray
+                miner_time_item = miner_time_coord_values[miner_time_idx]
+                if hasattr(miner_time_item, 'item'):
+                    miner_time_item = miner_time_item.item()  # Extract scalar from 0-d array
                 if isinstance(miner_time_item, (int, float, np.integer, np.floating)):
                     miner_time_actual_utc = pd.Timestamp(
                         miner_time_item, unit="ns", tz="UTC"
@@ -2436,7 +2516,9 @@ async def calculate_era5_miner_score(
                         else pd.Timestamp(miner_time_item).tz_convert("UTC")
                     )
 
-                era5_time_item = era5_truth_lead_slice.time.item()
+                era5_time_item = era5_time_coord_values[era5_time_idx]
+                if hasattr(era5_time_item, 'item'):
+                    era5_time_item = era5_time_item.item()  # Extract scalar from 0-d array
                 if isinstance(era5_time_item, (int, float, np.integer, np.floating)):
                     era5_time_actual_utc = pd.Timestamp(
                         era5_time_item, unit="ns", tz="UTC"
@@ -2447,6 +2529,11 @@ async def calculate_era5_miner_score(
                         if pd.Timestamp(era5_time_item).tzinfo is None
                         else pd.Timestamp(era5_time_item).tz_convert("UTC")
                     )
+                
+                # Deferred slice creation - these will be created per-variable in the loop
+                # to enable streaming memory usage
+                miner_forecast_lead_slice = None
+                era5_truth_lead_slice = None
 
                 # Strict time tolerance (seconds). Default 0 = exact required.
                 strict_time_tol_sec_cfg = task_instance.config.get(
@@ -2518,8 +2605,24 @@ async def calculate_era5_miner_score(
                     )
                     gfs_op_lead_slice = None
 
+            # STREAMING: Get variable lists from metadata only (no data loading)
+            # We only need to know which variables exist, not their data
+            miner_available_vars = set(miner_forecast_ds.data_vars)
+            era5_available_vars = set(era5_truth_ds.data_vars)
+            
             # Use normalized list to avoid KeyError on bare string configs
-            for var_config in variables_to_score:
+            for var_idx, var_config in enumerate(variables_to_score):
+                # MEMORY PRESSURE CHECK: Abort early if we're running low on memory
+                if _check_memory_pressure(f"ERA5 scoring {miner_hotkey[:8]} var {var_idx}"):
+                    logger.error(
+                        f"[FinalScore] Aborting ERA5 scoring for miner {miner_hotkey} due to memory pressure. "
+                        f"Completed {var_idx}/{len(variables_to_score)} variables for lead time {valid_time_dt}."
+                    )
+                    # Force aggressive cleanup before returning
+                    gc.collect()
+                    gc.collect()
+                    return False  # Allow retry later with fresh memory state
+                
                 var_name = var_config.get("name")
                 if not var_name:
                     logger.warning(f"[FinalScore] Skipping variable with missing name in config: {var_config}")
@@ -2528,7 +2631,16 @@ async def calculate_era5_miner_score(
                 standard_name_for_clim = var_config.get("standard_name", var_name)
                 var_key = f"{var_name}{var_level if var_level and var_level != 'all' else ''}"
                 
-                logger.debug(f"[FinalScore] Processing variable {var_key} at time {valid_time_dt}")
+                logger.debug(f"[FinalScore] Processing variable {var_key} at time {valid_time_dt} [{var_idx+1}/{len(variables_to_score)}]")
+                
+                # STREAMING: Create minimal time slices for just this variable iteration
+                # The slices are lazy but we'll explicitly release them after each variable
+                try:
+                    miner_forecast_lead_slice = miner_forecast_ds.isel(**{miner_time_name: miner_time_idx}).squeeze(drop=True)
+                    era5_truth_lead_slice = era5_truth_ds.isel(**{era5_time_name: era5_time_idx}).squeeze(drop=True)
+                except Exception as slice_err:
+                    logger.error(f"[FinalScore] Failed to create time slice for {var_key}: {slice_err}")
+                    continue
 
                 # Ensure both datetimes are proper datetime objects for subtraction
                 if isinstance(gfs_init_time_of_run, (int, float)):
@@ -4399,6 +4511,40 @@ async def calculate_era5_miner_score(
                         }
                     }
                     all_metrics_for_db.append(error_metric_row)
+                
+                # STREAMING CLEANUP: Release variable slices after EACH variable iteration
+                # This is critical to prevent memory accumulation across variables
+                finally:
+                    # CRITICAL: Clear local references to data-holding variables
+                    # These are defined in the try block and hold large numpy arrays
+                    miner_var_da_aligned = None
+                    truth_var_da_final = None
+                    climatology_da_aligned = None
+                    miner_vals_np = None
+                    truth_vals_cached = None
+                    climatology_vals_cached = None
+                    target_grid_for_interp = None
+                    raw_mse_result = None
+                    bias_corrected_result = None
+                    
+                    try:
+                        # Close and delete the per-variable slices
+                        if miner_forecast_lead_slice is not None:
+                            if hasattr(miner_forecast_lead_slice, 'close'):
+                                miner_forecast_lead_slice.close()
+                            del miner_forecast_lead_slice
+                            miner_forecast_lead_slice = None
+                        if era5_truth_lead_slice is not None:
+                            if hasattr(era5_truth_lead_slice, 'close'):
+                                era5_truth_lead_slice.close()
+                            del era5_truth_lead_slice
+                            era5_truth_lead_slice = None
+                        # Force garbage collection after each variable - multiple passes for thorough cleanup
+                        gc.collect()
+                        gc.collect()
+                        logger.debug(f"[FinalScore] Streaming cleanup complete for {var_key}")
+                    except Exception as _cleanup_err:
+                        pass  # Cleanup errors are non-fatal
             
             # MEMORY CLEANUP: After processing all variables for this lead time
             # Clean up lead time slices to prevent memory accumulation across lead times
@@ -4419,6 +4565,9 @@ async def calculate_era5_miner_score(
                         gfs_op_lead_slice.close()
                     del gfs_op_lead_slice
                     gfs_op_lead_slice = None
+                # Clear the chunk cache to free memory between lead times
+                if verifying_store_from_open is not None and hasattr(verifying_store_from_open, 'clear_cache'):
+                    verifying_store_from_open.clear_cache()
                 # Force garbage collection after each lead time
                 gc.collect()
                 logger.debug(f"[FinalScore] Cleaned up lead time {valid_time_dt} memory")
@@ -4426,6 +4575,14 @@ async def calculate_era5_miner_score(
                 logger.debug(f"[FinalScore] Lead time cleanup error: {_lead_cleanup_err}")
                 
     finally:
+        # MEMORY: Clear the VerifyingChunkMapper cache FIRST before closing dataset
+        try:
+            if verifying_store_from_open is not None and hasattr(verifying_store_from_open, 'clear_cache'):
+                freed = verifying_store_from_open.clear_cache()
+                logger.debug(f"[FinalScore] Cleared chunk cache for {miner_hotkey}, freed {freed / 1024 / 1024:.1f}MB")
+        except Exception as e:
+            logger.debug(f"[FinalScore] Cache clear error: {e}")
+            
         if miner_forecast_ds:
             try:
                 miner_forecast_ds.close()
@@ -4444,6 +4601,7 @@ async def calculate_era5_miner_score(
                 "miner_forecast_lead_slice",
                 "era5_truth_lead_slice",
                 "gfs_op_lead_slice",
+                "verifying_store_from_open",  # Also clean up the mapper reference
             ]
 
             for obj_name in miner_specific_objects:

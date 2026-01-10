@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import multiprocessing as mp
 import time
@@ -723,8 +724,15 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                 if reconcile_run is None:
                     await db.fail_validator_job(job["id"], "reconcile module missing")
                     return False
-                # Fetch all runs and reconcile
-                runs = await db.fetch_all("SELECT id FROM weather_forecast_runs ORDER BY id ASC")
+                # Only reconcile recent runs (last 14 days) to avoid churning on stale data
+                runs = await db.fetch_all(
+                    """
+                    SELECT id FROM weather_forecast_runs 
+                    WHERE gfs_init_time_utc > NOW() - INTERVAL '14 days'
+                      AND status NOT IN ('completed', 'failed', 'cancelled')
+                    ORDER BY id DESC
+                    """
+                )
                 total = 0
                 for r in runs:
                     try:
@@ -1103,6 +1111,8 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                         )
                         await db.complete_validator_job(job["id"], result={"cancelled": "miner_not_found"})
                         return True
+                    # Pre-job memory cleanup - ERA5 scoring is memory-intensive
+                    gc.collect()
                     try:
                         ok = await era5_step.run_item(
                             db,
@@ -1212,12 +1222,20 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                     _tm = _os.getenv("WEATHER_TASK_TEST_MODE", "").strip().lower() in ("1","true","yes","on")
                     t = WeatherTask(db_manager=db, node_type="validator", test_mode=_tm)
                     run_row = await db.fetch_one(
-                        "SELECT gfs_init_time_utc FROM weather_forecast_runs WHERE id = :rid",
+                        """
+                        SELECT gfs_init_time_utc 
+                        FROM weather_forecast_runs 
+                        WHERE id = :rid
+                        """,
                         {"rid": rid},
                     )
                     gfs_init = run_row and run_row.get("gfs_init_time_utc")
                     if gfs_init is None:
                         await db.complete_validator_job(job["id"], result={"skipped": "no_run"})
+                        return True
+                    # Skip stale runs (> 14 days old)
+                    if gfs_init and (datetime.now(timezone.utc) - gfs_init).days > 14:
+                        await db.complete_validator_job(job["id"], result={"skipped": "run_too_old"})
                         return True
                     leads = t.config.get("final_scoring_lead_hours", [24,48,72,96,120,144,168,192,216,240])
                     # Time-gate leads based on delay/buffer
@@ -1302,12 +1320,15 @@ async def process_one(db: ValidatorDatabaseManager, validator: Optional[Any] = N
                     import os as _os
                     _tm = _os.getenv("WEATHER_TASK_TEST_MODE", "").strip().lower() in ("1","true","yes","on")
                     t = WeatherTask(db_manager=db, node_type="validator", test_mode=_tm)
+                    # Process runs from last 20 days to cover full ERA5 scoring window
+                    # (10-day forecast horizon + 5-day ERA5 delay + 5-day buffer)
                     runs = await db.fetch_all(
                         """
                         SELECT id, gfs_init_time_utc
                         FROM weather_forecast_runs
-                        WHERE status NOT IN ('completed','failed')
-                        ORDER BY id
+                        WHERE status NOT IN ('completed','failed','cancelled')
+                          AND gfs_init_time_utc > NOW() - INTERVAL '20 days'
+                        ORDER BY id DESC
                         """
                     )
                     total_created = 0

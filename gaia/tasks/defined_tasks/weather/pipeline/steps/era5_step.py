@@ -35,11 +35,12 @@ class DataNotReadyError(Exception):
 
 
 # Lightweight in-process cache for ERA5 truth per (run_id, leads)
-# MEMORY OPTIMIZATION: Reduced from 3 to 2 entries to save ~1-2GB RAM
-# Each ERA5 dataset is ~1-2GB, so 2 entries = 2-4GB max cache
+# MEMORY OPTIMIZATION: Reduced to 1 entry - minimal cache to save memory
+# Each ERA5 dataset is ~1-2GB, so 1 entry = 1-2GB max cache
+# Most scoring is done in batches for same run, so single entry is usually sufficient
 _era5_truth_cache: Dict[Tuple[int, Tuple[int, ...]], Any] = {}
 _era5_truth_cache_order: list = []  # Track insertion order for LRU eviction
-MAX_ERA5_CACHE_ENTRIES = 2  # Keep only 2 most recent run datasets (reduced from 3)
+MAX_ERA5_CACHE_ENTRIES = 1  # Keep only most recent run dataset (reduced from 2)
 
 
 def _cleanup_era5_cache():
@@ -214,7 +215,7 @@ async def run_item(
                 """
                 UPDATE weather_forecast_steps 
                 SET status = 'failed', 
-                    error_json = :error_json::jsonb
+                    error_json = CAST(:error_json AS jsonb)
                 WHERE run_id = :rid AND miner_uid = :uid AND step_name = 'era5'
                   AND status NOT IN ('completed', 'failed')
                 """,
@@ -626,6 +627,7 @@ async def run_item(
             era5_climatology_ds=clim,
         )
     import time
+    import gc
     t0 = time.perf_counter()
     try:
         # Execute scoring without an overall timeout; rely on internal guards and error handling
@@ -643,6 +645,18 @@ async def run_item(
             f"[ERA5] Exception during scoring for run {run_id} miner {miner_uid} leads={ready_leads}: {e}\nTRACEBACK:\n{tb_text}"
         )
         ok = False
+    finally:
+        # MEMORY CLEANUP: Close and release datasets after each scoring
+        # Climatology is now opened lazily each time, so we can safely close it
+        try:
+            if clim is not None:
+                clim.close()
+                del clim
+        except Exception:
+            pass
+        # Force garbage collection after each scoring to prevent OOM
+        gc.collect()
+        gc.collect()  # Double collect to ensure cyclic references are cleaned
     if not ok:
         # Build descriptive error message from latest response/error state
         detailed_msg = "ERA5 scoring failed"

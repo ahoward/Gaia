@@ -1509,6 +1509,24 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 where_extra = " AND job_type LIKE :jprefix"
                 params["jprefix"] = f"{job_type_prefix}%"
 
+            # GLOBAL ERA5 concurrency limit: Allow up to N ERA5 jobs simultaneously.
+            # With memory optimizations (lazy climatology, chunk cache cleanup), each ERA5
+            # scoring run uses ~4.5GB stable. With 2 concurrent, peak is ~9GB which is safe.
+            # ERA5 scoring jobs can be: 'weather.era5', 'era5.score', etc.
+            import os
+            max_concurrent_era5 = int(os.getenv("MAX_CONCURRENT_ERA5_SCORING", "2"))
+            era5_serialization_check = f"""
+                AND NOT (
+                  (job_type LIKE 'era5.%' OR job_type = 'weather.era5' OR job_type LIKE '%.era5%')
+                  AND (
+                    SELECT COUNT(*) FROM validator_jobs other
+                    WHERE (other.job_type LIKE 'era5.%' OR other.job_type = 'weather.era5' OR other.job_type LIKE '%.era5%')
+                      AND other.status = 'in_progress'
+                      AND other.lease_expires_at > NOW()
+                  ) >= {max_concurrent_era5}
+                )
+            """
+
             query = f"""
             WITH cte AS (
               SELECT id
@@ -1525,6 +1543,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     AND x.status = 'in_progress'
                     AND x.lease_expires_at > NOW()
                 )
+                {era5_serialization_check}
               ORDER BY priority ASC, created_at ASC
               FOR UPDATE SKIP LOCKED
               LIMIT 1
@@ -1743,8 +1762,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 {"rid": run_id, "uid": miner_uid, "lh": lead_hours},
             )
             if score_exists:
-                logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: score already exists")
-                return None
+                return None  # Score already exists
             
             # Check 2: Step status is terminal (succeeded or failed)
             step_row = await self.fetch_one(
@@ -1760,8 +1778,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 retry_count = step_row.get("retry_count") or 0
                 
                 if step_status in ("succeeded", "failed"):
-                    logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: step status is {step_status}")
-                    return None
+                    return None  # Step already terminal
                 
                 # Check 3: Retry count exceeded - mark as permanently failed so we stop scanning
                 if retry_count >= 5:
@@ -1790,8 +1807,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 {"sk": singleton_key},
             )
             if count_row and count_row.get("cnt", 0) >= 5:
-                logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: 5+ jobs already exist for this key")
-                return None
+                return None  # Too many jobs for this key
             
             # Check for active OR completed job (we don't want to recreate completed work)
             existing_job = await self.fetch_one(
@@ -1805,8 +1821,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 {"sk": singleton_key},
             )
             if existing_job:
-                logger.debug(f"[ERA5 Job] Skipped run {run_id} miner {miner_uid} L{lead_hours}h: job {existing_job['id']} exists with status {existing_job['status']}")
-                return None
+                return None  # Job already exists
             
             # All checks passed - create the job atomically
             payload = {
@@ -1878,7 +1893,28 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
         Returns number of jobs inserted.
         """
         try:
-            # CLEANUP: Bulk-fail any ERA5 steps for miners with permanent verification failures
+            # CLEANUP 1: Cancel steps from old/stale runs (> 14 days or run completed/failed)
+            # This prevents infinite churn on ancient data
+            try:
+                stale_result = await self.execute(
+                    """
+                    UPDATE weather_forecast_steps s
+                    SET status = 'cancelled'
+                    FROM weather_forecast_runs run
+                    WHERE s.run_id = run.id
+                      AND s.status NOT IN ('succeeded', 'failed', 'cancelled')
+                      AND (
+                          run.gfs_init_time_utc < NOW() - INTERVAL '14 days'
+                          OR run.status IN ('completed', 'failed', 'cancelled')
+                      )
+                    """
+                )
+                if hasattr(stale_result, 'rowcount') and stale_result.rowcount and stale_result.rowcount > 0:
+                    logger.info(f"[EnqueueSteps] Cancelled {stale_result.rowcount} steps from stale/completed runs")
+            except Exception as stale_err:
+                logger.debug(f"[EnqueueSteps] Stale cleanup failed (non-fatal): {stale_err}")
+            
+            # CLEANUP 2: Bulk-fail any ERA5 steps for miners with permanent verification failures
             # This prevents job creation loops for miners that will never succeed
             try:
                 # Use explicit casting for jsonb_build_object to avoid asyncpg type inference issues
@@ -1891,7 +1927,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     WHERE s.run_id = r.run_id 
                       AND s.miner_uid = r.miner_uid
                       AND s.step_name = 'era5'
-                      AND s.status NOT IN ('completed', 'failed')
+                      AND s.status NOT IN ('succeeded', 'failed', 'cancelled')
                       AND (
                           r.status IN ('verification_failed', 'error', 'failed', 'miner_offline', 'miner_not_found', 'timeout', 'invalid_response')
                           OR (r.verification_passed IS NOT TRUE AND r.status NOT IN ('inference_pending', 'inference_running', 'inference_complete', 'forecast_ready'))
@@ -1904,12 +1940,14 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                 logger.debug(f"[EnqueueSteps] Cleanup step failed (non-fatal): {cleanup_err}")
             
             # Simplified query - duplicate prevention is handled by create_era5_scoring_job
+            # Only process steps from recent runs (last 14 days) to avoid churning on stale data
             steps = await self.fetch_all(
                 """
                 SELECT s.id AS step_id, s.run_id, s.miner_uid, s.step_name,
                        r.id AS response_id, r.miner_hotkey, r.status as response_status, 
                        r.verification_passed, s.substep, s.lead_hours, s.retry_count, s.status
                 FROM weather_forecast_steps s
+                JOIN weather_forecast_runs run ON run.id = s.run_id
                 LEFT JOIN weather_miner_responses r
                   ON r.run_id = s.run_id AND r.miner_uid = s.miner_uid
                 WHERE 
@@ -1922,7 +1960,9 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                     OR (s.status = 'retry_scheduled' AND (s.next_retry_time IS NULL OR s.next_retry_time <= NOW()))
                     OR (s.status = 'waiting_for_truth' AND s.next_retry_time IS NOT NULL AND s.next_retry_time <= NOW())
                   )
-                ORDER BY s.run_id ASC, s.miner_uid ASC, s.lead_hours ASC
+                  AND run.gfs_init_time_utc > NOW() - INTERVAL '14 days'
+                  AND run.status NOT IN ('completed', 'failed', 'cancelled')
+                ORDER BY s.run_id DESC, s.miner_uid ASC, s.lead_hours ASC
                 LIMIT :limit
                 """,
                 {"limit": limit},
@@ -2001,7 +2041,7 @@ class ValidatorDatabaseManager(BaseDatabaseManager):
                                 """
                                 UPDATE weather_forecast_steps 
                                 SET status = 'failed', 
-                                    error_json = :error_json::jsonb
+                                    error_json = CAST(:error_json AS jsonb)
                                 WHERE id = :sid AND status NOT IN ('completed', 'failed')
                                 """,
                                 {"sid": s["step_id"], "error_json": json.dumps(error_obj)},

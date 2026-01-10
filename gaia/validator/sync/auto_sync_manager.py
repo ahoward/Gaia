@@ -705,13 +705,13 @@ class AutoSyncManager:
             # 7. Handle stanza setup intelligently with timeout
             try:
                 stanza_success = await asyncio.wait_for(
-                    self._intelligent_stanza_setup(), timeout=600
-                )  # 10 minute timeout
+                    self._intelligent_stanza_setup(), timeout=1200
+                )  # 20 minute timeout (full backups can be slow)
                 if not stanza_success:
                     logger.error("❌ Stanza setup failed")
                     return False
             except asyncio.TimeoutError:
-                logger.error("❌ Stanza setup timed out after 10 minutes")
+                logger.error("❌ Stanza setup timed out after 20 minutes")
                 return False
 
             # 8. Start application-controlled scheduling
@@ -1853,6 +1853,68 @@ pg1-user={self.config['pguser']}
             logger.error(f"Failed to configure pgBackRest: {e}")
             return False
 
+    async def _run_backup_with_progress(
+        self, cmd: list, backup_type: str, start_time: datetime
+    ) -> tuple[int, str]:
+        """Run a backup command with real-time progress streaming.
+        
+        Returns (returncode, stderr_output).
+        """
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        stderr_lines = []
+        last_progress_log = start_time
+        progress_interval = 30  # Log progress every 30 seconds
+
+        async def read_stream(stream, is_stderr: bool):
+            nonlocal last_progress_log
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                decoded = line.decode().strip()
+                if not decoded:
+                    continue
+                    
+                # Escape angle brackets to prevent Loguru parsing errors
+                safe_line = decoded.replace('<', '&lt;').replace('>', '&gt;')
+                
+                if is_stderr:
+                    stderr_lines.append(decoded)
+                    # Log errors immediately
+                    if "error" in decoded.lower() or "warn" in decoded.lower():
+                        logger.warning(f"📦 Backup: {safe_line}")
+                else:
+                    # Log progress lines (pgbackrest outputs progress to stdout)
+                    now = datetime.now()
+                    # Always log important progress indicators
+                    if any(kw in decoded.lower() for kw in [
+                        "backup start", "backup stop", "manifest", "checksum", 
+                        "archive-push", "complete", "expire", "%"
+                    ]):
+                        logger.info(f"📦 Backup progress: {safe_line}")
+                        last_progress_log = now
+                    elif (now - last_progress_log).total_seconds() >= progress_interval:
+                        # Periodic progress update
+                        elapsed = (now - start_time).total_seconds()
+                        logger.info(
+                            f"📦 Backup running... ({elapsed:.0f}s elapsed) - {safe_line[:100]}"
+                        )
+                        last_progress_log = now
+
+        # Read both streams concurrently
+        await asyncio.gather(
+            read_stream(process.stdout, is_stderr=False),
+            read_stream(process.stderr, is_stderr=True),
+        )
+
+        await process.wait()
+        return process.returncode, "\n".join(stderr_lines)
+
     async def _initialize_pgbackrest(self) -> bool:
         """Initialize pgBackRest stanza and intelligently handle initial backup based on existing backups."""
         try:
@@ -1932,6 +1994,8 @@ pg1-user={self.config['pguser']}
                 f'--stanza={self.config["stanza_name"]}',
                 "backup",
                 f"--type={backup_type}",
+                "--resume",  # Automatically resume any interrupted backups
+                "--log-level-console=detail",  # Verbose progress output
             ]
 
             if self.test_mode:
@@ -1940,25 +2004,20 @@ pg1-user={self.config['pguser']}
 
             logger.info(f"🔄 Running backup command: {' '.join(backup_cmd)}")
 
-            process = await asyncio.create_subprocess_exec(
-                *backup_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            # Stream output in real-time for progress visibility
+            returncode, stderr_output = await self._run_backup_with_progress(
+                backup_cmd, backup_type, backup_start_time
             )
-            stdout, stderr = await process.communicate()
 
             backup_end_time = datetime.now()
             backup_duration = backup_end_time - backup_start_time
 
-            if process.returncode != 0:
+            if returncode != 0:
                 logger.error(
                     f"❌ Initial {backup_type.upper()} backup FAILED after {backup_duration.total_seconds():.1f} seconds"
                 )
-                logger.error(f"Error output: {stderr.decode()}")
-                if stdout:
-                    # Escape angle brackets to prevent Loguru color tag parsing errors
-                    backup_output = stdout.decode().replace('<', '&lt;').replace('>', '&gt;')
-                    logger.debug(f"Backup stdout: {backup_output}")
+                if stderr_output:
+                    logger.error(f"Error output: {stderr_output}")
                 return False
 
             logger.info(
@@ -1970,11 +2029,6 @@ pg1-user={self.config['pguser']}
             logger.info(
                 f"⏱️ Backup finished at: {backup_end_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
             )
-
-            if stdout:
-                # Escape angle brackets to prevent Loguru color tag parsing errors
-                backup_output = stdout.decode().replace('<', '&lt;').replace('>', '&gt;')
-                logger.debug(f"Backup output: {backup_output}")
 
             # Verify backup was uploaded to R2
             logger.info("🔍 Verifying initial backup upload to R2...")
@@ -2860,6 +2914,8 @@ pg1-user={self.config['pguser']}
                 f'--stanza={self.config["stanza_name"]}',
                 "backup",
                 f"--type={backup_type}",
+                "--resume",  # Automatically resume any interrupted backups
+                "--log-level-console=detail",  # Verbose progress output
             ]
 
             if self.test_mode:
@@ -2871,16 +2927,15 @@ pg1-user={self.config['pguser']}
                 f"⏱️ Backup started at: {backup_start_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
             )
 
-            # Execute the backup
-            process = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            # Stream output in real-time for progress visibility
+            returncode, stderr_output = await self._run_backup_with_progress(
+                cmd, backup_type, backup_start_time
             )
-            stdout, stderr = await process.communicate()
 
             backup_end_time = datetime.now()
             backup_duration = backup_end_time - backup_start_time
 
-            if process.returncode == 0:
+            if returncode == 0:
                 logger.info(
                     f"✅ {backup_type.upper()} backup process completed successfully"
                 )
@@ -2890,11 +2945,6 @@ pg1-user={self.config['pguser']}
                 logger.info(
                     f"⏱️ Backup finished at: {backup_end_time.strftime('%Y-%m-%d %H:%M:%S')} UTC"
                 )
-
-                if stdout:
-                    # Escape angle brackets to prevent Loguru color tag parsing errors
-                    backup_output = stdout.decode().replace('<', '&lt;').replace('>', '&gt;')
-                    logger.debug(f"Backup output: {backup_output}")
 
                 # Verify R2 upload by checking backup info
                 logger.info("🔍 Verifying backup upload to R2...")
@@ -2931,11 +2981,8 @@ pg1-user={self.config['pguser']}
                 logger.error(
                     f"❌ {backup_type.upper()} backup FAILED after {backup_duration.total_seconds():.1f} seconds"
                 )
-                logger.error(f"Error output: {stderr.decode()}")
-                if stdout:
-                    # Escape angle brackets to prevent Loguru color tag parsing errors
-                    backup_output = stdout.decode().replace('<', '&lt;').replace('>', '&gt;')
-                    logger.debug(f"Backup stdout: {backup_output}")
+                if stderr_output:
+                    logger.error(f"Error output: {stderr_output}")
                 return False
 
         except Exception as e:

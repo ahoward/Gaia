@@ -1612,31 +1612,72 @@ class WeatherTask(Task, WeatherTaskHardeningMixin):
         return None
 
     async def _get_or_load_era5_climatology(self) -> Optional[xr.Dataset]:
-        if self.era5_climatology_ds is None:
-            climatology_path = self.config.get("era5_climatology_path")
-            if climatology_path:
+        """
+        Returns a lazily-opened ERA5 climatology dataset from GCS.
+        
+        MEMORY OPTIMIZATION: Open lazily from remote - xarray/zarr will only
+        fetch the chunks needed when .sel(dayofyear=X, hour=Y) is called.
+        No local caching (the full dataset is 600GB+).
+        """
+        climatology_path = self.config.get("era5_climatology_path")
+        if not climatology_path:
+            logger.error(
+                "WEATHER_ERA5_CLIMATOLOGY_PATH not configured. Cannot load climatology for ACC calculation."
+            )
+            return None
+            
+        # Open lazily from GCS - this is fast, only reads metadata
+        try:
+            ds = await asyncio.to_thread(self._open_climatology_lazy, climatology_path)
+            if ds is not None:
+                logger.debug(f"Opened ERA5 climatology lazily from: {climatology_path}")
+            return ds
+        except Exception as e:
+            logger.error(f"Failed to open ERA5 climatology: {e}", exc_info=True)
+            return None
+    
+    def _open_climatology_lazy(self, path: str) -> Optional[xr.Dataset]:
+        """Open climatology Zarr lazily - only metadata is read, chunks loaded on demand."""
+        import xarray as xr
+        import fsspec
+        
+        # Register blosc codec
+        try:
+            import numcodecs
+            from numcodecs import Blosc
+            blosc_codec = Blosc(cname="zstd", clevel=3, shuffle=Blosc.BITSHUFFLE)
+            if hasattr(numcodecs, "register_codec"):
+                numcodecs.register_codec(blosc_codec)
+        except Exception:
+            pass
+        
+        # For GCS paths, use fsspec mapper
+        if path.startswith("gs://"):
+            try:
+                fs = fsspec.filesystem("gcs", token="anon")
+                mapper = fs.get_mapper(path)
+                # Open with chunks="auto" for lazy loading - only metadata read now
+                ds = xr.open_zarr(mapper, consolidated=True, chunks="auto")
+                return ds
+            except Exception:
                 try:
-                    logger.info(f"Loading ERA5 climatology from: {climatology_path}")
-                    self.era5_climatology_ds = await asyncio.to_thread(
-                        self._load_era5_climatology_sync, climatology_path
-                    )
-                    if self.era5_climatology_ds is not None:
-                        logger.info("ERA5 climatology loaded successfully.")
-                    else:
-                        logger.error(
-                            "ERA5 climatology loading failed - all strategies returned None"
-                        )
+                    ds = xr.open_zarr(mapper, consolidated=False, chunks="auto")
+                    return ds
                 except Exception as e:
-                    logger.error(
-                        f"Failed to load ERA5 climatology from {climatology_path}: {e}",
-                        exc_info=True,
-                    )
-                    self.era5_climatology_ds = None
-            else:
-                logger.error(
-                    "WEATHER_ERA5_CLIMATOLOGY_PATH not configured. Cannot load climatology for ACC calculation."
-                )
-        return self.era5_climatology_ds
+                    logger.error(f"Failed to open GCS climatology Zarr: {e}")
+                    return None
+        else:
+            # Local path
+            try:
+                ds = xr.open_zarr(path, consolidated=True, chunks="auto")
+                return ds
+            except Exception:
+                try:
+                    ds = xr.open_zarr(path, consolidated=False, chunks="auto")
+                    return ds
+                except Exception as e:
+                    logger.error(f"Failed to open climatology Zarr: {e}")
+                    return None
 
     async def build_score_row(
         self,

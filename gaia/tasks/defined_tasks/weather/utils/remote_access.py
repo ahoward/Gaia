@@ -287,19 +287,56 @@ async def open_verified_remote_zarr_variable(
             pass
 
         is_consolidated = ".zmetadata" in trusted_manifest.get("files", {})
+        logger.debug(f"Job {job_id}: Manifest has .zmetadata: {is_consolidated}")
         
         # Open metadata first to determine available variables; then select with alias support
         loop = asyncio.get_running_loop()
-        base_ds = await loop.run_in_executor(
-            None,
-            lambda: xr.open_zarr(
-                verifying_mapper,
-                consolidated=is_consolidated,
-                decode_times=True,
-                mask_and_scale=True,
-                chunks="auto",
+        try:
+            base_ds = await loop.run_in_executor(
+                None,
+                lambda: xr.open_zarr(
+                    verifying_mapper,
+                    consolidated=is_consolidated,
+                    decode_times=True,
+                    mask_and_scale=True,
+                    chunks="auto",
+                )
             )
-        )
+        except (KeyError, FileNotFoundError) as open_err:
+            # If consolidated open fails (e.g., .zmetadata missing or verification fails),
+            # try non-consolidated open with relaxed metadata checking as fallback
+            logger.warning(f"Job {job_id}: Initial open failed ({open_err}), trying fallback with relaxed metadata...")
+            try:
+                # Create a new mapper with strict_metadata=False for fallback
+                # This allows metadata files (.zgroup, .zarray, etc.) to pass through
+                # while still verifying data chunks
+                fallback_mapper = VerifyingChunkMapper(
+                    root=zarr_store_url_cleaned,
+                    fs=fs,
+                    trusted_manifest=trusted_manifest,
+                    job_id_for_logging=f"{job_id}_fallback",
+                    strict_metadata=False,  # Allow metadata passthrough
+                )
+                base_ds = await loop.run_in_executor(
+                    None,
+                    lambda: xr.open_zarr(
+                        fallback_mapper,
+                        consolidated=False,  # Don't use consolidated since .zmetadata failed
+                        decode_times=True,
+                        mask_and_scale=True,
+                        chunks="auto",
+                    )
+                )
+                # Update the registered mapper to the fallback one
+                try:
+                    register_verifying_mapper(job_id, fallback_mapper)
+                except Exception:
+                    pass
+                verifying_mapper = fallback_mapper
+                logger.info(f"Job {job_id}: Fallback open succeeded with relaxed metadata checking")
+            except Exception as fallback_err:
+                logger.error(f"Job {job_id}: Fallback also failed: {fallback_err}")
+                raise open_err
         if base_ds is None:
             logger.error(f"Job {job_id}: Failed to open Zarr dataset for variable selection")
             return (None, trusted_manifest) if return_manifest else None
@@ -369,7 +406,11 @@ async def open_verified_remote_zarr_variable(
         return ds
 
     except Exception as e:
-        logger.error(f"Job {job_id}: Error opening variable-specific Zarr: {e}")
+        import traceback
+        logger.error(
+            f"Job {job_id}: Error opening variable-specific Zarr: {e}\n"
+            f"Traceback: {traceback.format_exc()}"
+        )
         return (None, frozen_manifest) if return_manifest else None
 
 

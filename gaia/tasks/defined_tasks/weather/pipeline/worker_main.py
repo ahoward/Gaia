@@ -187,7 +187,7 @@ async def main() -> None:
             raise
     try:
         idle = float(os.getenv("WEATHER_WORKER_IDLE_SLEEP", "5"))
-        mem_limit = float(os.getenv("WEATHER_WORKER_RSS_LIMIT_MB", "4500"))
+        mem_limit = float(os.getenv("WEATHER_WORKER_RSS_LIMIT_MB", "8000"))
         logger.info(f"started (idle_sleep={idle}s, rss_limit={mem_limit}MB)")
         await worker_loop(db, idle_sleep=idle, memory_limit_mb=mem_limit)
     finally:
@@ -271,7 +271,7 @@ async def utility_main() -> None:
             raise
     try:
         idle = float(os.getenv("WEATHER_WORKER_IDLE_SLEEP", "5"))
-        mem_limit = float(os.getenv("WEATHER_WORKER_RSS_LIMIT_MB", "4500"))
+        mem_limit = float(os.getenv("WEATHER_WORKER_RSS_LIMIT_MB", "8000"))
         logger.info(f"started (UTILITY) (idle_sleep={idle}s, rss_limit={mem_limit}MB)")
         await utility_worker_loop(db, idle_sleep=idle, memory_limit_mb=mem_limit)
     finally:
