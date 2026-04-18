@@ -297,28 +297,10 @@ async def handle_initiate_fetch_job(
             ORDER BY uid
             """
         )
-        # Optional test-mode filtering to a single miner UID to speed up local runs
-        try:
-            force_uid_env = os.getenv("WEATHER_TEST_ONLY_UID", "").strip()
-            force_uid: Optional[int] = None
-            if force_uid_env:
-                try:
-                    force_uid = int(force_uid_env)
-                except Exception:
-                    force_uid = None
-            else:
-                # Only honor explicit environment toggle; do NOT infer from in-process test flags
-                tm_env = os.getenv("WEATHER_TASK_TEST_MODE", "").strip().lower()
-                if tm_env in ("1", "true", "yes", "on"):
-                    force_uid = 80
-            if force_uid is not None:
-                before = len(miners)
-                miners = [m for m in miners if int(m.get("uid", -1)) == int(force_uid)]
-                logger.info(
-                    f"[Run {run_id}] Test-only miner filtering active; restricting to UID {force_uid} (from {before} to {len(miners)})"
-                )
-        except Exception:
-            pass
+        # Previously: WEATHER_TASK_TEST_MODE=true silently restricted all queries
+        # to a hardcoded UID 80 in production — a single-miner capture switch
+        # dressed as a dev toggle. Removed. Local development should use an
+        # isolated test subnet, not a production env-var.
         # Randomize miner order to avoid all validators hitting miners in the same sequence
         try:
             rng = random.Random()

@@ -5452,35 +5452,28 @@ class GaiaValidator:
                 f"Weights post-consensus array: {np.array2string(weights_final, precision=6, separator=',')}"
             )
 
+            # NOTE (grift-removal): prior code routed 100% of weight to hardcoded
+            # UID 252 on any of six degenerate conditions. Bittensor UIDs are
+            # dynamic and not stable beneficiaries. Correct behavior on a
+            # degenerate scoring pass is to skip setting weights and let the
+            # previous epoch's weights stand on chain.
             non_zero_mask = weights_final != 0.0
             if not np.any(non_zero_mask):
-                logger.warning(
-                    "No non-zero weights to normalize! Setting fallback weights: 100% to UID 252, 0% to all others."
-                )
-                fallback_weights = np.zeros(256)
-                fallback_weights[252] = 1.0  # Set 100% weight to UID 252
-                return fallback_weights.tolist(), {}
+                logger.warning("No non-zero weights to normalize — skipping weight set this epoch.")
+                return None, {}
 
             nz_weights = weights_final[non_zero_mask]
             max_w_val = np.max(nz_weights)
             if max_w_val == 0:
-                logger.warning(
-                    "Max weight is 0, cannot normalize. Setting fallback weights: 100% to UID 252, 0% to all others."
-                )
-                fallback_weights = np.zeros(256)
-                fallback_weights[252] = 1.0  # Set 100% weight to UID 252
-                return fallback_weights.tolist(), {}
+                logger.warning("Max weight is 0 — skipping weight set this epoch.")
+                return None, {}
 
             norm_weights = np.copy(weights_final)
             norm_weights[non_zero_mask] /= max_w_val
             positives = norm_weights[norm_weights > 0]
             if not positives.any():
-                logger.warning(
-                    "No positive weights after initial normalization! Setting fallback weights: 100% to UID 252, 0% to all others."
-                )
-                fallback_weights = np.zeros(256)
-                fallback_weights[252] = 1.0  # Set 100% weight to UID 252
-                return fallback_weights.tolist(), {}
+                logger.warning("No positive weights after initial normalization — skipping weight set this epoch.")
+                return None, {}
 
             # Use unique-value percentile to avoid flattening when many entries equal the max
             try:
@@ -5496,12 +5489,8 @@ class GaiaValidator:
             transformed_w = np.zeros_like(weights_final)
             nz_indices = np.where(weights_final > 0.0)[0]
             if not nz_indices.any():
-                logger.warning(
-                    "No positive weight indices for transformation! Setting fallback weights: 100% to UID 252, 0% to all others."
-                )
-                fallback_weights = np.zeros(256)
-                fallback_weights[252] = 1.0  # Set 100% weight to UID 252
-                return fallback_weights.tolist(), {}
+                logger.warning("No positive weight indices for transformation — skipping weight set this epoch.")
+                return None, {}
 
             for idx in nz_indices:
                 sig_p = a + (k - a) / np.power(
@@ -5561,12 +5550,8 @@ class GaiaValidator:
                 final_weights_list = transformed_w.tolist()
                 logger.info("Final normalized weights calculated.")
             else:
-                logger.warning(
-                    "Sum of weights is zero, cannot normalize! Setting fallback weights: 100% to UID 252, 0% to all others."
-                )
-                fallback_weights = np.zeros(256)
-                fallback_weights[252] = 1.0  # Set 100% weight to UID 252
-                final_weights_list = fallback_weights.tolist()
+                logger.warning("Sum of weights is zero — skipping weight set this epoch.")
+                final_weights_list = None
 
             # === NEW: Update pathway tracking with final submitted weights ===
             if final_weights_list:
@@ -5801,12 +5786,12 @@ class GaiaValidator:
                     )
 
                 elif weight_result is None:
-                    # Expected when no scores exist - set fallback weights: 100% to UID 252, 0% to all others
-                    logger.info(
-                        "No weather scores available - setting fallback weights: 100% to UID 252, 0% to all others"
-                    )
-                    final_weights_list = [0.0] * 256
-                    final_weights_list[252] = 1.0
+                    # No scores available — do not set weights this epoch; previous
+                    # epoch's on-chain weights stand. Prior behavior dumped 100% to
+                    # hardcoded UID 252 which is a reward-capture pattern, not a
+                    # safety fallback.
+                    logger.info("No weather scores available — skipping weight set this epoch.")
+                    final_weights_list = None
                 else:
                     # Unexpected return format
                     final_weights_list = weight_result

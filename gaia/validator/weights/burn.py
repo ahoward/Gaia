@@ -30,10 +30,15 @@ def apply_burn_from_env(
       - Sum of weights remains unchanged (normalization downstream preserves final fractions).
     """
     try:
-        enabled = _parse_bool(os.getenv("BURN_MINER_EMISSION", "true"))
+        # Burn is OFF by default. Prior defaults routed 75% of emission to a
+        # hardcoded hotkey with no sunset, which is reward capture, not burn.
+        # Operators who genuinely want to burn must now opt in explicitly with
+        # BURN_MINER_EMISSION=true, a non-zero BURN_RATE, and their own
+        # BURN_HOTKEY (no default).
+        enabled = _parse_bool(os.getenv("BURN_MINER_EMISSION", "false"))
         if not enabled:
             return weights_by_uid
-        rate_str = os.getenv("BURN_RATE", "0.75")
+        rate_str = os.getenv("BURN_RATE", "0.0")
         try:
             burn_rate = float(rate_str)
         except Exception:
@@ -41,7 +46,7 @@ def apply_burn_from_env(
         burn_rate = max(0.0, min(1.0, burn_rate))
         if burn_rate <= 0.0:
             return weights_by_uid
-        burn_hotkey = os.getenv("BURN_HOTKEY", "5GmhjCqDTsRcKqPFw4FDig8tVBfFGNrwP8ywe5En5hnELwDQ").strip()
+        burn_hotkey = os.getenv("BURN_HOTKEY", "").strip()
         if not burn_hotkey:
             logger.warning("[Burn] BURN_MINER_EMISSION enabled but BURN_HOTKEY is not set - skipping burn")
             return weights_by_uid

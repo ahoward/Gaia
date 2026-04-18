@@ -131,20 +131,12 @@ class FiberWeightSetter:
         active_nodes = (weights_tensor > 0).sum().item()
 
         if active_nodes == 0:
-            logger.warning(
-                "No active nodes found - setting fallback weights: 100% to UID 252, 0% to all others"
-            )
-            # Set fallback weights with 100% to UID 252
-            fallback_weights = torch.zeros(len(node_ids), dtype=torch.float32)
-            if 252 < len(node_ids):
-                # Find the position of UID 252 in the node_ids list
-                try:
-                    uid_252_index = node_ids.index(252)
-                    fallback_weights[uid_252_index] = 1.0
-                    logger.info(f"Set 100% weight to UID 252 at index {uid_252_index}")
-                except ValueError:
-                    logger.warning("UID 252 not found in node_ids, using zero weights")
-            return fallback_weights, node_ids
+            # Previously dumped 100% of weight to hardcoded UID 252. That is a
+            # reward-capture pattern, not a fallback. Returning zeros causes the
+            # caller to skip setting weights this epoch; the on-chain state
+            # from the previous epoch stands, which is the correct safe default.
+            logger.warning("No active nodes found — returning zero weights; caller should skip weight set.")
+            return torch.zeros(len(node_ids), dtype=torch.float32), node_ids
 
         # Summarize input weights prior to normalization
         try:
@@ -294,19 +286,12 @@ class FiberWeightSetter:
 
             # Copy weights and zero out validators
             weights_copy = weights.copy()
-            # Exempt burn UID (subnet owner) from zeroing if burn is enabled
-            try:
-                from gaia.validator.weights.burn import get_burn_uid_if_enabled
-                exempt_burn_uid = get_burn_uid_if_enabled(self.substrate, self.netuid)
-            except Exception:
-                exempt_burn_uid = None
+            # Previously: the burn UID was exempted from this zeroing pass,
+            # which allowed the burn recipient to double-dip (earn validator
+            # emissions AND collect the burn stream). Exemption removed — all
+            # active validators are zeroed uniformly.
             for uid in active_validator_uids:
                 if uid < len(weights_copy):
-                    if exempt_burn_uid is not None and int(uid) == int(exempt_burn_uid):
-                        logger.info(
-                            f"Skipping zeroing of burn UID {uid} due to active burn settings"
-                        )
-                        continue
                     if weights_copy[uid] > 0:
                         logger.info(
                             f"Setting validator UID {uid} weight to zero (was {weights_copy[uid]:.6f})"
