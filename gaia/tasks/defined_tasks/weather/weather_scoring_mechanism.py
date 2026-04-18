@@ -363,15 +363,16 @@ async def evaluate_miner_forecast_day1(
                 },
             )
 
-        hardcoded_valid_times: Optional[List[datetime]] = day1_scoring_config.get(
-            "hardcoded_valid_times_for_eval"
-        )
-        if hardcoded_valid_times:
-            logger.warning(
-                f"[Day1Score] USING HARDCODED VALID TIMES FOR EVALUATION: {hardcoded_valid_times}"
+        # Previously: `hardcoded_valid_times_for_eval` config key let the
+        # operator cherry-pick which time windows are scored — miners who
+        # pre-optimized for those windows would score disproportionately well.
+        # Removed. Time windows are now derived solely from `lead_times_hours`.
+        if day1_scoring_config.get("hardcoded_valid_times_for_eval"):
+            logger.error(
+                "[Day1Score] Ignoring `hardcoded_valid_times_for_eval` — this "
+                "override was a scoring-window backdoor and has been disabled."
             )
-            times_to_evaluate = hardcoded_valid_times
-        else:
+        if True:
             lead_times_to_score_hours: List[int] = day1_scoring_config.get(
                 "lead_times_hours",
                 task_instance.config.get("initial_scoring_lead_hours", [6, 12]),
