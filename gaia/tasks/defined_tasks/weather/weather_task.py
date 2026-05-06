@@ -482,9 +482,11 @@ def _load_config(self):
         )
         config["day1_clone_delta_thresholds"] = default_clone_delta_thresholds
 
-    # Day1 binary QC weighting (default 5%)
+    # Day1 binary QC weighting (default 20%; see docs/weather_scoring_system.md
+    # "Weight history" — 0.05 default introduced 2025-09-02 (25cc35c) without
+    # commit-message rationale and is restored to 0.20 pending one).
     config["weather_score_day1_weight"] = float(
-        os.getenv("WEATHER_SCORE_DAY1_WEIGHT", "0.05")
+        os.getenv("WEATHER_SCORE_DAY1_WEIGHT", "0.2")
     )
     # Day1 binary threshold (>= threshold counts as pass)
     config["day1_binary_threshold"] = float(
@@ -509,8 +511,9 @@ def _load_config(self):
     config["tier_no_era5_day1_cap"] = float(
         os.getenv("WEATHER_TIER_NO_ERA5_DAY1_CAP", "0.05")
     )  # max day1 weight contribution when no ERA5
+    # ERA5 weighting (default 80%; companion to weather_score_day1_weight above).
     config["weather_score_era5_weight"] = float(
-        os.getenv("WEATHER_SCORE_ERA5_WEIGHT", "0.95")
+        os.getenv("WEATHER_SCORE_ERA5_WEIGHT", "0.8")
     )
     config["weather_bonus_value_add"] = float(
         os.getenv("WEATHER_BONUS_VALUE_ADD", "0.05")

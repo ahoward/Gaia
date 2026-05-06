@@ -206,15 +206,36 @@ Blended overall_forecast_score (used for weighting/ranking):
 - Binary Day1 QC pass is used instead of numeric Day1 in the blend:
   - Let `day1_pass = 1` if `Day1_overall >= day1_binary_threshold` else `0` (default threshold `0.1`).
   - `overall_forecast_score = W_era5 * ERA5_norm_avg + W_day1_eff * day1_pass`
-  - Defaults: `W_era5 = 0.95`, `W_day1 = 0.05`.
+  - Defaults: `W_era5 = 0.8`, `W_day1 = 0.2`.
   - Tiering for miners without ERA5: `W_day1_eff = min(W_day1 * tier_no_era5_factor, tier_no_era5_day1_cap)`; otherwise `W_day1_eff = W_day1`.
     - Defaults: `tier_no_era5_factor = 0.2`, `tier_no_era5_day1_cap = 0.05`.
-  - Purpose: keep Day1 as a light QC gate while preventing manipulation of the Day1 magnitude from affecting rankings.
+  - Purpose: Day1 QC remains a meaningful component of the blended score so
+    that miners caught at the day-1 stage (the fast-feedback cheating-
+    detection signal, which uses GFS rather than ERA5 ground truth) do not
+    retain near-full standing on the basis of an ERA5 score that was itself
+    derived from the very ground truth a cheating miner may have submitted.
+
+Weight history (preserved here so future readers can audit the rationale):
+- `52eae8d` (2025-09-02 10:02 UTC, geardici): introduced `W_day1 = 0.20`,
+  `W_era5 = 0.80` with stated rationale *"day1 GFS exploit clamped, weight
+  reduced for day1 component"*. `scripts/weather_sweep.py` still carries
+  these as `base_W_day1 = 0.2`, `base_W_era5 = 0.8`.
+- `25cc35c` (2025-09-02 19:32 UTC, geardici, ~9h later, same engineer):
+  reduced to `W_day1 = 0.05`, `W_era5 = 0.95`; commit message
+  *"day1 update - check weather_scoring_system.md for details"* — no
+  rationale stated in the commit message. The spec text added at the same
+  time read: *"keep Day1 as a light QC gate while preventing manipulation
+  of the Day1 magnitude from affecting rankings."* This downweights the
+  Day1 cheating-detection signal by ~75% relative to the morning's
+  exploit-clamp setting.
+- This document and the runtime are restored to the 80/20 weighting from
+  `52eae8d` pending a rationale, in commit message form, for the further
+  reduction in `25cc35c`.
 
 Configuration (env overrides):
 - `WEATHER_DAY1_BINARY_THRESHOLD` (default `0.1`)
-- `WEATHER_SCORE_DAY1_WEIGHT` (default `0.05`)
-- `WEATHER_SCORE_ERA5_WEIGHT` (default `0.95`)
+- `WEATHER_SCORE_DAY1_WEIGHT` (default `0.2`)
+- `WEATHER_SCORE_ERA5_WEIGHT` (default `0.8`)
 
 ---
 
@@ -444,7 +465,7 @@ weather_miner_scores (
 ### Weather Forecast Stats Table (selected fields and semantics)
 - `era5_score_[24h..240h]`: stores per-lead normalized scores on [0, 1] (not raw RMSE). Written during final scoring as soon as each lead is available.
 - `era5_combined_score`: average of all 10 per-lead normalized scores (zeros for missing).
-- `overall_forecast_score`: blended overall score used for ranking/weights (`W_era5 * ERA5_norm_avg + W_day1_eff * day1_pass`, defaults `W_era5=0.95`, `W_day1=0.05`, `day1_pass = 1{Day1_overall≥0.1}`).
+- `overall_forecast_score`: blended overall score used for ranking/weights (`W_era5 * ERA5_norm_avg + W_day1_eff * day1_pass`, defaults `W_era5=0.8`, `W_day1=0.2`, `day1_pass = 1{Day1_overall≥0.1}`).
 - `avg_rmse`, `avg_acc`, `avg_skill_score`: averages computed from component scores for the run/miner (written at scoring time).
 - `forecast_status` / `current_forecast_stage`: updated throughout the pipeline (e.g., `day1_scored`, `era5_scoring`, `completed`).
 

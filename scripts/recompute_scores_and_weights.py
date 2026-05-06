@@ -13,10 +13,27 @@ async def list_runs(db: ValidatorDatabaseManager) -> List[int]:
 
 
 async def recompute_overall_for_run(db: ValidatorDatabaseManager, run_id: int) -> int:
-    # Recompute overall_forecast_score as 0.95 * ERA5_norm_avg + 0.05 * day1_pass with completeness penalty
+    # Recompute overall_forecast_score as W_era5 * ERA5_norm_avg + W_day1 * day1_pass
+    # with completeness penalty.
+    #
+    # Weight history (see docs/weather_scoring_system.md for current spec):
+    #   - 52eae8d (2025-09-02 10:02 UTC, geardici): introduced W_day1=0.20, W_era5=0.80
+    #     with stated rationale "day1 GFS exploit clamped, weight reduced for day1
+    #     component"; weather_sweep.py still carries these as base values.
+    #   - 25cc35c (2025-09-02 19:32 UTC, geardici, ~9 hours later): reduced W_day1
+    #     to 0.05 / W_era5 to 0.95 across spec + weather_task.py + weather_logic.py;
+    #     commit message: "day1 update - check weather_scoring_system.md for details"
+    #     (no rationale in commit message; spec line added: "Purpose: keep Day1 as
+    #     a light QC gate while preventing manipulation of the Day1 magnitude from
+    #     affecting rankings").
+    #   - 59e1ab2 (2025-09-11, geardici): this script was added at 95/5.
+    # This PR restores the 80/20 weighting from 52eae8d, which retains the
+    # exploit-clamping rationale of the morning reduction without the further
+    # ~75% downweight of the day1 cheating-detection signal that 25cc35c
+    # introduced without commit-message rationale.
     cfg_task = WeatherTask(db_manager=db, node_type="validator", test_mode=True)
     qc_threshold = float(cfg_task.config.get("day1_binary_threshold", 0.1))
-    Wd, We = 0.05, 0.95
+    Wd, We = 0.2, 0.8
 
     rows = await db.fetch_all(
         """

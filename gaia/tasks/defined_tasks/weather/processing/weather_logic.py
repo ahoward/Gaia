@@ -5001,14 +5001,16 @@ async def _calculate_and_store_aggregated_era5_score(
     qc_threshold = float(task_instance.config.get("day1_binary_threshold", 0.1))
     day1_pass = 1.0 if (day1_overall is not None and float(day1_overall) >= qc_threshold) else 0.0
 
-    # Blend with configured weights (defaults: 0.95 ERA5, 0.05 Day1-pass)
-    W_era5 = task_instance.config.get("weather_score_era5_weight", 0.95)
-    W_day1 = task_instance.config.get("weather_score_day1_weight", 0.05)
+    # Blend with configured weights (defaults: 0.8 ERA5, 0.2 Day1-pass; see
+    # docs/weather_scoring_system.md "Weight history" — 95/5 default introduced
+    # 2025-09-02 in 25cc35c without commit-message rationale).
+    W_era5 = task_instance.config.get("weather_score_era5_weight", 0.8)
+    W_day1 = task_instance.config.get("weather_score_day1_weight", 0.2)
     try:
         W_era5 = float(W_era5)
         W_day1 = float(W_day1)
     except Exception:
-        W_era5, W_day1 = 0.95, 0.05
+        W_era5, W_day1 = 0.8, 0.2
     if (W_era5 + W_day1) > 0:
         norm = float(W_era5 + W_day1)
         W_era5 /= norm
